@@ -1,5 +1,5 @@
 <#
-Terrarium 1.1.0 - the AI cage: isolated Debian VMs on Hyper-V for AI agents.
+Terrarium 1.3.0 - the AI cage: isolated Debian VMs on Hyper-V for AI agents.
 (Formerly "AI Cage": internal names - the .aicage folder, the AICage switch, the Aic commands -
 keep the old name so existing VMs go on working.)
 Start it with Terrarium.cmd (it asks for Administrator rights).   Terrarium.cmd console = commands only.
@@ -31,11 +31,11 @@ function Get-AicLeftovers {
         ForEach-Object { $items.Add([pscustomobject]@{ Kind = 'Account'; Name = $_.Name; Detail = 'share account'; Sid = $_.SID.Value }) }
 
     Get-SmbShare -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like 'AICage-*' -and $names -notcontains $_.Name.Substring(7) } |
+        Where-Object { $_.Name -like 'AICage-*' -and $names -notcontains ($_.Name.Substring(7) -replace '\.\d+$', '') } |
         ForEach-Object { $items.Add([pscustomobject]@{ Kind = 'Share'; Name = $_.Name; Detail = $_.Path; Sid = $null }) }
 
-    Get-NetFirewallRule -Name 'AICage-SMB-*', 'AICage-NoSMB-*', 'AICage-LanSsh-*' -ErrorAction SilentlyContinue |
-        Where-Object { $names -notcontains ($_.Name -replace '^AICage-((No)?SMB|LanSsh)-', '') } |
+    Get-NetFirewallRule -Name 'AICage-SMB-*', 'AICage-NoSMB-*', 'AICage-LanSsh-*', 'AICage-LanPorts-*' -ErrorAction SilentlyContinue |
+        Where-Object { $names -notcontains ($_.Name -replace '^AICage-((No)?SMB|LanSsh|LanPorts)-', '') } |
         ForEach-Object { $items.Add([pscustomobject]@{ Kind = 'Firewall'; Name = $_.Name; Detail = $_.DisplayName; Sid = $null }) }
 
     $putty = 'HKCU:\Software\SimonTatham\PuTTY\Sessions'
@@ -154,28 +154,67 @@ function ConvertTo-AicB64([string]$s) { return [Convert]::ToBase64String([Text.E
 # Runs as root. Written to disk every 30 s (not 5 min), so even a hard hang leaves its traces.
 $script:AicJournalSetup = 'mkdir -p /etc/systemd/journald.conf.d /var/log/journal && printf "[Journal]\nStorage=persistent\nSyncIntervalSec=30s\n" > /etc/systemd/journald.conf.d/terrarium.conf && systemd-tmpfiles --create --prefix /var/log/journal && systemctl restart systemd-journald'
 
-# Mounts the share at /mnt/shared (= ~/shared). Needs USER_NAME, HOST_IP, SHARE, RO and log();
-# used at the first boot and when a shared folder is added later.
-$script:AicMountScript = @'
+# Makes the VM's mounts of its shared folders exactly the list in WANT ("<SMB share> <ro 0|1>
+# <name>" each): //laptop/<share> on /mnt/<name>, linked as ~/<name>. Lines of ours that are no
+# longer wanted are unmounted and removed; unchanged ones are left alone, so open files stay open.
+# Runs as root; needs USER_NAME, HOST_IP and log(). Used at the first boot and on every change.
+$script:AicMountSyncScript = @'
 uid=$(id -u "$USER_NAME"); gid=$(id -g "$USER_NAME")
-opts="credentials=/root/.smb-aicage,uid=$uid,gid=$gid,vers=3.1.1,file_mode=0775,dir_mode=0775,_netdev,nofail,x-systemd.automount"
-[ "$RO" = 1 ] && opts="ro,$opts"
-mkdir -p /mnt/shared
-grep -q " /mnt/shared " /etc/fstab || echo "//$HOST_IP/$SHARE /mnt/shared cifs $opts 0 0" >> /etc/fstab
+base="credentials=/root/.smb-aicage,uid=$uid,gid=$gid,vers=3.1.1,file_mode=0775,dir_mode=0775,_netdev,nofail,x-systemd.automount"
+mark=' cifs .*credentials=/root/.smb-aicage'
+new=""
+for w in "${WANT[@]}"; do
+  set -- $w
+  o="$base"; [ "$2" = 1 ] && o="ro,$o"
+  new="$new//$HOST_IP/$1 /mnt/$3 cifs $o 0 0"$'\n'
+done
+old=$(grep -- "$mark" /etc/fstab || true)
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  printf '%s' "$new" | grep -qxF -- "$line" && continue
+  dir=$(echo "$line" | awk '{print $2}')
+  systemctl stop "$(systemd-escape -p --suffix=automount "$dir")" 2>/dev/null || true
+  umount -l "$dir" 2>/dev/null || true
+  link="/home/$USER_NAME/${dir#/mnt/}"
+  if [ -L "$link" ] && [ "$(readlink "$link")" = "$dir" ]; then rm -f "$link"; fi
+  rmdir "$dir" 2>/dev/null || true
+  log "shared folder at $dir unmounted (taken away or changed)"
+done <<< "$old"
+{ grep -v -- "$mark" /etc/fstab || true; printf '%s' "$new"; } > /etc/fstab.aicage
+cat /etc/fstab.aicage > /etc/fstab && rm -f /etc/fstab.aicage
 systemctl daemon-reload
-systemctl restart remote-fs.target || true
-if ls /mnt/shared >/dev/null 2>&1; then log "shared folder mounted at /mnt/shared"; else log "WARNING: shared folder did not mount"; fi
-ln -sfn /mnt/shared "/home/$USER_NAME/shared" && chown -h "$USER_NAME:$USER_NAME" "/home/$USER_NAME/shared"
+for w in "${WANT[@]}"; do
+  set -- $w
+  dir="/mnt/$3"; link="/home/$USER_NAME/$3"
+  o="$base"; [ "$2" = 1 ] && o="ro,$o"
+  mkdir -p "$dir"
+  if ! printf '%s\n' "$old" | grep -qxF -- "//$HOST_IP/$1 $dir cifs $o 0 0"; then
+    umount -l "$dir" 2>/dev/null || true
+    systemctl restart "$(systemd-escape -p --suffix=automount "$dir")" 2>/dev/null || true
+  fi
+  if ls "$dir" >/dev/null 2>&1; then log "shared folder mounted at $dir (~/$3)"; else log "WARNING: shared folder $1 did not mount at $dir"; fi
+  if { [ ! -e "$link" ] && [ ! -L "$link" ]; } || [ "$(readlink "$link" 2>/dev/null)" = "$dir" ] || { [ -L "$link" ] && [ ! -e "$link" ]; }; then
+    ln -sfn "$dir" "$link" && chown -h "$USER_NAME:$USER_NAME" "$link"
+  else
+    log "WARNING: ~/$3 already exists in the VM, so the shared folder is only at $dir - give it another name in Terrarium"
+  fi
+done
 '@
+
+function New-AicMountSyncScript {
+    # The script above with this VM's list of shared folders.
+    param([Parameter(Mandatory)]$State)
+    $want = @(Get-AicShares $State | ForEach-Object { "'{0} {1} {2}'" -f $_.ShareName, $(if ($_.ReadOnly) { 1 } else { 0 }), $_.Name })
+    return "WANT=($($want -join ' '))`n" + $script:AicMountSyncScript
+}
 
 function New-AicFirstBootScript {
     param($State, [string]$Keyboard)
-    $ro = if ($State.SharedReadOnly) { '1' } else { '0' }
     $lines = @(
         '#!/bin/bash'
         '# Terrarium first-boot setup. Runs once, from cloud-init; output lands in /var/log/cloud-init-output.log.'
         'set -u'
-        "USER_NAME='$($State.User)'; HOST_IP='$(Get-AicHostIp)'; SHARE='$($State.ShareName)'; RO='$ro'; KB='$Keyboard'"
+        "USER_NAME='$($State.User)'; HOST_IP='$(Get-AicHostIp)'; KB='$Keyboard'"
         'log() { echo "aicage: $*"; }'
         ''
         'if [ -f /etc/locale.gen ]; then'
@@ -186,7 +225,7 @@ function New-AicFirstBootScript {
         '# Keep the system log across restarts: after a hang, "journalctl -b -1" shows what happened.'
         $script:AicJournalSetup
         ''
-        $(if (Test-AicHasShare $State) { $script:AicMountScript } else { 'log "no shared folder: this VM sees no folder of the laptop"' })
+        $(if (Test-AicHasShare $State) { New-AicMountSyncScript -State $State } else { 'log "no shared folder: this VM sees no folder of the laptop"' })
         ''
         'if [ -x /usr/local/sbin/aicage-setup.sh ]; then'
         '  log "running setup script"'
@@ -321,7 +360,7 @@ function New-AicSeedIso {
 # settings) and the program folder ("Program"). Each VM is in one of them, chosen when it is
 # made; Terrarium looks in both. Root is the Home place ("Root" in config.json overrides it).
 
-$script:AicVersion = '1.1.0'
+$script:AicVersion = '1.3.0'
 
 # Terrarium.ps1 (the single-file build) passes the tool folder as $AicToolRoot; the module form
 # (development) finds it as the parent of the module folder.
@@ -339,6 +378,11 @@ $script:AicDefaults = [ordered]@{
     Dns         = @('1.1.1.1', '9.9.9.9')
     ImageBase   = 'https://cloud.debian.org/images/cloud/trixie/latest'
     ImageName   = 'debian-13-generic-amd64'
+    # At start the window reads version.txt of the repository and says when a newer Terrarium is
+    # out. Nothing is sent but the request itself; false turns it off.
+    CheckForUpdates = $true
+    UpdateUrl       = 'https://raw.githubusercontent.com/parvuselephantus/Terrarium/main/version.txt'
+    DownloadUrl     = 'https://github.com/parvuselephantus/Terrarium/releases/latest'
     # Strict isolation: extra address ranges to deny (e.g. a company network on public addresses),
     # and whether networks the laptop has a route to (VPN, an office LAN on public addresses) are
     # denied too.
@@ -1474,6 +1518,8 @@ function Set-AicIsolation {
 # not. TCP only. Windows keeps the forwards across restarts. Even without a forward the laptop
 # reaches the VM's ports directly at http://<VM address>:<port>; the VM still reaches nothing of
 # the laptop (the direction VM -> laptop stays blocked by the firewall rules above).
+# Network ports (LanPorts, optional, off by default) listen on every address of the laptop
+# instead, for the other computers of the local network: see "Network ports" below.
 
 $script:AicPortProxyKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\PortProxy'
 
@@ -1525,19 +1571,27 @@ function Remove-AicPortProxy {
 
 function Get-AicPortConflict {
     # Why some of these laptop ports cannot be forwarded to VM $Name (empty: all fine). $LanPort is
-    # the network SSH port (see Set-AicLanSsh below), which listens on every address of the laptop.
-    param([Parameter(Mandatory)][string]$Name, [string[]]$Ports, [string]$Ip, [int]$LanPort = 0)
+    # the network SSH port (see Set-AicLanSsh below) and $LanPorts the network ports ('laptop:vm');
+    # both listen on every address of the laptop.
+    param([Parameter(Mandatory)][string]$Name, [string[]]$Ports, [string]$Ip, [int]$LanPort = 0, [string[]]$LanPorts = @())
     $msgs = @()
     $mine = @(Get-AicPortProxy | Where-Object { $Ip -and $_.ConnectAddress -eq $Ip } | ForEach-Object { $_.ListenPort })
     $others = @(Get-AicState | Where-Object { $_.Name -ne $Name })
-    $checks = @($Ports | ForEach-Object { [pscustomobject]@{ Port = $_.Split(':')[0]; Lan = $false } })
+    $checks = @($Ports | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Port = $_.Split(':')[0]; Lan = $false } })
+    $local = @($checks | ForEach-Object { $_.Port })
+    foreach ($lp in @($LanPorts | Where-Object { $_ } | ForEach-Object { $_.Split(':')[0] })) {
+        if ($local -contains $lp) { $msgs += "laptop port $lp is listed for this laptop only (-Ports) and for the network (-LanPorts) - list it once: a network port works on this laptop too, as localhost:$lp"; continue }
+        if ($LanPort -and "$LanPort" -eq $lp) { $msgs += "laptop port $lp is the network SSH port already"; continue }
+        $checks += [pscustomobject]@{ Port = $lp; Lan = $true }
+    }
     if ($LanPort) {
-        if (@($checks | ForEach-Object { $_.Port }) -contains "$LanPort") { $msgs += "laptop port $LanPort cannot be a localhost port and the network SSH port at once" }
+        if ($local -contains "$LanPort") { $msgs += "laptop port $LanPort cannot be a localhost port and the network SSH port at once" }
         else { $checks += [pscustomobject]@{ Port = "$LanPort"; Lan = $true } }
     }
     foreach ($c in $checks) {
         $h = $c.Port
-        $o = $others | Where-Object { (@(Get-AicPortForward $_ | ForEach-Object { $_.Split(':')[0] }) + @(Get-AicLanSshPort $_ | Where-Object { $_ } | ForEach-Object { "$_" })) -contains $h } | Select-Object -First 1
+        $o = $others | Where-Object { (@(Get-AicPortForward $_ | ForEach-Object { $_.Split(':')[0] }) + @(Get-AicLanPorts $_ | ForEach-Object { $_.Split(':')[0] }) +
+            @(Get-AicLanSshPort $_ | Where-Object { $_ } | ForEach-Object { "$_" })) -contains $h } | Select-Object -First 1
         if ($o) { $msgs += "laptop port $h already goes to VM $($o.Name)"; continue }
         if ($mine -contains $h) { continue }
         $busy = Get-NetTCPConnection -State Listen -LocalPort ([int]$h) -ErrorAction SilentlyContinue |
@@ -1551,15 +1605,18 @@ function Get-AicPortConflict {
 }
 
 function Set-AicPortForward {
-    # Makes the port proxy match the VM's Ports list and its network SSH port, and the firewall
-    # rule of the network SSH port.
+    # Makes the port proxy match the VM's Ports list, its network ports and its network SSH port,
+    # and the firewall rules of the last two.
     param([Parameter(Mandatory)]$State)
     $want = @(Get-AicPortForward $State)
     $lan = Get-AicLanSshPort $State
-    $bad = @(Get-AicPortConflict -Name $State.Name -Ports $want -Ip $State.Ip -LanPort $lan)
+    $net = @(Get-AicLanPorts $State)
+    $bad = @(Get-AicPortConflict -Name $State.Name -Ports $want -Ip $State.Ip -LanPort $lan -LanPorts $net)
     if ($bad.Count) { throw "Cannot forward: $($bad -join '; ')." }
     foreach ($e in @(Get-AicPortProxy | Where-Object { $_.ConnectAddress -eq $State.Ip })) { Remove-AicPortProxy -Entry $e }
-    if (-not $want.Count -and -not $lan) { Write-AicLog 'No port forwards' -Level Debug; Set-AicLanSshRule -State $State; return }
+    if (-not $want.Count -and -not $lan -and -not $net.Count) {
+        Write-AicLog 'No port forwards' -Level Debug; Set-AicLanSshRule -State $State; Set-AicLanPortsRule -State $State; return
+    }
 
     $svc = Get-Service iphlpsvc -ErrorAction SilentlyContinue
     if (-not $svc) { throw 'The IP Helper service (iphlpsvc), which forwards the ports, is missing on this laptop.' }
@@ -1585,7 +1642,18 @@ function Set-AicPortForward {
         } catch { Write-AicLog "Network SSH over IPv6 not set up ($($_.Exception.Message)) - IPv4 works" -Level Warn }
         Write-AicLog "port $lan of this laptop, from the local network -> $($State.Name) SSH (port 22)" -Level Info
     }
+    foreach ($f in $net) {
+        $h, $v = $f.Split(':')
+        Invoke-AicNative -FilePath 'netsh.exe' -ArgumentList @('interface', 'portproxy', 'add', 'v4tov4',
+            'listenaddress=0.0.0.0', "listenport=$h", "connectaddress=$($State.Ip)", "connectport=$v") | Out-Null
+        try {
+            Invoke-AicNative -FilePath 'netsh.exe' -ArgumentList @('interface', 'portproxy', 'add', 'v6tov4',
+                'listenaddress=::', "listenport=$h", "connectaddress=$($State.Ip)", "connectport=$v") | Out-Null
+        } catch { Write-AicLog "Network port $h over IPv6 not set up ($($_.Exception.Message)) - IPv4 works" -Level Warn }
+        Write-AicLog "port $h of this laptop, from the local network and this laptop -> $($State.Name) port $v" -Level Info
+    }
     Set-AicLanSshRule -State $State
+    Set-AicLanPortsRule -State $State
     Start-Sleep -Seconds 1
     foreach ($f in $want) {
         $h = $f.Split(':')[0]
@@ -1593,8 +1661,10 @@ function Set-AicPortForward {
             Write-AicLog "Windows does not listen on localhost:$h yet. If it stays so: Restart-Service iphlpsvc" -Level Warn
         }
     }
-    if ($lan -and -not (Get-NetTCPConnection -State Listen -LocalPort $lan -LocalAddress 0.0.0.0 -ErrorAction SilentlyContinue)) {
-        Write-AicLog "Windows does not listen on port $lan yet. If it stays so: Restart-Service iphlpsvc" -Level Warn
+    foreach ($h in @(@($lan | Where-Object { $_ }) + @($net | ForEach-Object { $_.Split(':')[0] }))) {
+        if (-not (Get-NetTCPConnection -State Listen -LocalPort ([int]$h) -LocalAddress 0.0.0.0 -ErrorAction SilentlyContinue)) {
+            Write-AicLog "Windows does not listen on port $h yet. If it stays so: Restart-Service iphlpsvc" -Level Warn
+        }
     }
 }
 
@@ -1614,35 +1684,103 @@ function Get-AicLanSshPort($State) {
 
 function Get-AicLanSshRuleName($State) { return "AICage-LanSsh-$($State.Name)" }
 
-function Set-AicLanSshRule {
-    # Made again whenever it differs from exactly the scope below (or should not be there).
-    param([Parameter(Mandatory)]$State)
-    $name = Get-AicLanSshRuleName $State
-    $old = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
-    $port = Get-AicLanSshPort $State
-    if ($old -and $port) {
+function Set-AicLanRule {
+    # An allow rule for laptop ports from the local network. Made again whenever it differs from
+    # exactly the scope below (or should not be there: no ports).
+    param([Parameter(Mandatory)][string]$Name, [int[]]$Ports = @(), [string]$DisplayName)
+    $old = Get-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue
+    $want = (@($Ports | Sort-Object { [int]$_ }) -join ',')
+    if ($old -and $want) {
         $pf = $old | Get-NetFirewallPortFilter; $af = $old | Get-NetFirewallAddressFilter
+        $have = (@($pf.LocalPort | Sort-Object { [int]$_ }) -join ',')
         if ("$($old.Action)" -eq 'Allow' -and "$($old.Direction)" -eq 'Inbound' -and "$($old.Enabled)" -eq 'True' -and "$($old.Profile)" -eq 'Domain, Private' -and
-            "$($pf.Protocol)" -eq 'TCP' -and "$($pf.LocalPort)" -eq "$port" -and "$($af.RemoteAddress)" -eq 'LocalSubnet') { return }
+            "$($pf.Protocol)" -eq 'TCP' -and $have -eq $want -and "$($af.RemoteAddress)" -eq 'LocalSubnet' -and "$($old.DisplayName)" -eq $DisplayName) { return }
     }
-    if ($old) { Write-AicLog "Remove-NetFirewallRule $name" -Level Cmd; $old | Remove-NetFirewallRule }
-    if (-not $port) { return }
-    Write-AicLog "New-NetFirewallRule ${name}: allow inbound TCP $port from LocalSubnet, Private and Domain networks only" -Level Cmd
-    New-NetFirewallRule -Name $name -DisplayName "Terrarium - SSH from the local network to $($State.Name) (port $port)" -Group 'Terrarium' `
-        -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -RemoteAddress LocalSubnet -Profile Private, Domain | Out-Null
+    if ($old) { Write-AicLog "Remove-NetFirewallRule $Name" -Level Cmd; $old | Remove-NetFirewallRule }
+    if (-not $want) { return }
+    Write-AicLog "New-NetFirewallRule ${Name}: allow inbound TCP $want from LocalSubnet, Private and Domain networks only" -Level Cmd
+    New-NetFirewallRule -Name $Name -DisplayName $DisplayName -Group 'Terrarium' `
+        -Direction Inbound -Action Allow -Protocol TCP -LocalPort ([string[]]@($Ports | ForEach-Object { "$_" })) -RemoteAddress LocalSubnet -Profile Private, Domain | Out-Null
+}
+
+function Set-AicLanSshRule {
+    param([Parameter(Mandatory)]$State)
+    $port = Get-AicLanSshPort $State
+    Set-AicLanRule -Name (Get-AicLanSshRuleName $State) -Ports @($port | Where-Object { $_ }) `
+        -DisplayName "Terrarium - SSH from the local network to $($State.Name) (port $port)"
+}
+
+function Get-AicLanNetwork {
+    # The networks this laptop is on (not Hyper-V's own switches) and what Windows calls them:
+    # Public, Private or DomainAuthenticated.
+    return @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -notlike 'vEthernet*' } | ForEach-Object {
+        [pscustomobject]@{
+            Name           = "$($_.Name)"
+            InterfaceAlias = "$($_.InterfaceAlias)"
+            InterfaceIndex = $_.InterfaceIndex
+            Category       = "$($_.NetworkCategory)"
+            Label          = "'$($_.Name)' ($($_.InterfaceAlias))"
+        }
+    })
 }
 
 function Get-AicLanAddress {
     # How other computers find this laptop: its name and its IPv4 addresses on networks that Windows
     # calls Private or Domain (only there the firewall rule lets them in).
-    $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -notlike 'vEthernet*' })
-    $trusted = @($profiles | Where-Object { "$($_.NetworkCategory)" -in 'Private', 'DomainAuthenticated' })
+    $nets = @(Get-AicLanNetwork)
+    $trusted = @($nets | Where-Object { $_.Category -in 'Private', 'DomainAuthenticated' })
     $ips = @($trusted | ForEach-Object { Get-NetIPAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue } |
         Where-Object { $_.IPAddress -notlike '169.254.*' } | ForEach-Object { $_.IPAddress } | Select-Object -Unique)
+    $public = @($nets | Where-Object { $_.Category -eq 'Public' })
     return [pscustomobject]@{
-        Name      = $env:COMPUTERNAME.ToLower()
-        Addresses = $ips
-        Public    = @($profiles | Where-Object { "$($_.NetworkCategory)" -eq 'Public' } | ForEach-Object { "$($_.Name) ($($_.InterfaceAlias))" })
+        Name           = $env:COMPUTERNAME.ToLower()
+        Addresses      = $ips
+        Public         = @($public | ForEach-Object { $_.Label })
+        PublicNetworks = $public
+    }
+}
+
+function Set-AicLanNetworkPrivate {
+    <#
+    .SYNOPSIS
+    Tells Windows that a network of this laptop is your own (Private), so that other computers
+    on it can use "SSH from the network". The same as Windows Settings - Network & internet -
+    your network - Network profile type - Private.
+    .DESCRIPTION
+    Only for your own network, at home or in your office - never in a cafe, hotel or other
+    public network. Windows then also uses its home settings there (e.g. network discovery).
+    Without -InterfaceAlias: every network that Windows now calls Public.
+    .EXAMPLE
+    Set-AicLanNetworkPrivate -InterfaceAlias 'Ethernet 3'
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param([string[]]$InterfaceAlias)
+    if (-not (Test-AicAdmin)) { throw 'Run as Administrator.' }
+    Start-AicLog 'lan-private'
+    $nets = @(Get-AicLanNetwork | Where-Object Category -eq 'Public')
+    if ($InterfaceAlias) { $nets = @($nets | Where-Object { $InterfaceAlias -contains $_.InterfaceAlias }) }
+    if (-not $nets.Count) { Write-AicLog 'No Public network to make Private' -Level Info; return }
+    foreach ($n in $nets) {
+        if (-not $PSCmdlet.ShouldProcess($n.Label, 'Make the network Private (your own network)')) { continue }
+        Write-AicLog "Set-NetConnectionProfile -InterfaceAlias '$($n.InterfaceAlias)' -NetworkCategory Private" -Level Cmd
+        try { Set-NetConnectionProfile -InterfaceIndex $n.InterfaceIndex -NetworkCategory Private -ErrorAction Stop }
+        catch { throw "Windows did not let Terrarium make $($n.Label) Private: $($_.Exception.Message) Do it in Windows Settings - Network & internet - $($n.InterfaceAlias) - Network profile type - Private." }
+        Write-AicLog "$($n.Label) is Private now: other computers on it can log in to VMs with SSH from the network" -Level Ok
+    }
+}
+
+function Write-AicLanNetworkWarning {
+    # Loud, with the way out, when no network lets the other computers in.
+    $lan = Get-AicLanAddress
+    if ($lan.Addresses.Count) {
+        if ($lan.Public.Count) { Write-AicLog "Not reachable on Public networks: $($lan.Public -join ', ')" -Level Info }
+        return
+    }
+    if ($lan.Public.Count) {
+        Write-AicLog "Other computers cannot connect yet: Windows calls $($lan.Public -join ', ') Public, and Terrarium opens its network ports only on Private networks." -Level Warn
+        Write-AicLog "If it is your own network (home, office): Terrarium - Settings - Advanced - 'Make ... Private', or Set-AicLanNetworkPrivate. Not in a cafe or hotel." -Level Warn
+    } else {
+        Write-AicLog 'Other computers cannot connect yet: this laptop is on no network that Windows calls Private or Domain.' -Level Warn
     }
 }
 
@@ -1672,6 +1810,7 @@ function Get-AicLanSshInfo {
         Command   = "putty $p$($State.User)@$($lan.Name)"
         Addresses = $lan.Addresses
         Public    = $lan.Public
+        PublicNetworks = $lan.PublicNetworks
         HostKeys  = $keys
     }
 }
@@ -1682,8 +1821,9 @@ function Get-AicLanSshDefaultPort {
     $s = Get-AicState -Name $Name
     $ip = if ($s) { $s.Ip } else { $null }
     $ports = if ($s) { @(Get-AicPortForward $s) } else { @() }
+    $net = if ($s) { @(Get-AicLanPorts $s) } else { @() }
     foreach ($p in @(22) + (2222..2240)) {
-        if (-not @(Get-AicPortConflict -Name $Name -Ports $ports -Ip $ip -LanPort $p).Count) { return $p }
+        if (-not @(Get-AicPortConflict -Name $Name -Ports $ports -Ip $ip -LanPort $p -LanPorts $net).Count) { return $p }
     }
     return 2222
 }
@@ -1694,11 +1834,139 @@ function Write-AicLanSshInfo {
     Write-AicLog "From another computer on your network: $($i.Command)$(if ($i.Addresses.Count) { "  (or the address $($i.Addresses -join ', '))" }), with the Linux password" -Level Ok
     Write-AicLog "Anyone on that network can try the password; if it is still 'ai', change it in the VM: passwd" -Level Info
     foreach ($k in $i.HostKeys) { Write-AicLog "The first time, PuTTY shows the VM's key - it must be: $k" -Level Info }
-    if (-not $i.Addresses.Count) {
-        Write-AicLog "No network of this laptop is Private or Domain in Windows, so the firewall lets nobody in. Windows Settings - Network - your network - Private, if it is your own." -Level Warn
-    } elseif ($i.Public.Count) {
-        Write-AicLog "Not reachable on Public networks: $($i.Public -join ', ')" -Level Info
+    Write-AicLanNetworkWarning
+}
+
+# ---- Network ports ----------------------------------------------------------------------
+# Optional, per VM, off by default: other computers on the local network open a port of the VM
+# - a web app, an API - as http://<laptop name>:<port>. Like SSH from the network: Windows' port
+# proxy listens on every address of the laptop (so localhost on the laptop works too), and one
+# firewall rule (AICage-LanPorts-<vm>) lets in only the laptop's own subnets on Private or Domain
+# networks. The VM still opens no connection into the network on its own. State: LanPorts (the
+# list, 'laptop:vm') and LanPortsOff (switched off, list kept to switch it on again).
+
+function Get-AicLanPortList($State) {
+    # The list as saved, also while switched off.
+    if ($State.PSObject.Properties['LanPorts'] -and $State.LanPorts) { return @($State.LanPorts) }
+    return @()
+}
+
+function Test-AicLanPortsOn($State) {
+    return [bool](@(Get-AicLanPortList $State).Count -and -not ($State.PSObject.Properties['LanPortsOff'] -and $State.LanPortsOff))
+}
+
+function Get-AicLanPorts($State) {
+    # The network ports in use now: empty while switched off.
+    if (Test-AicLanPortsOn $State) { return @(Get-AicLanPortList $State) }
+    return @()
+}
+
+function Get-AicLanPortsRuleName($State) { return "AICage-LanPorts-$($State.Name)" }
+
+function Set-AicLanPortsRule {
+    param([Parameter(Mandatory)]$State)
+    $ports = @(Get-AicLanPorts $State | ForEach-Object { [int]$_.Split(':')[0] })
+    Set-AicLanRule -Name (Get-AicLanPortsRuleName $State) -Ports $ports `
+        -DisplayName "Terrarium - ports from the local network to $($State.Name) ($($ports -join ', '))"
+}
+
+function Get-AicVmListeners {
+    # What listens on TCP port $Port inside the VM, as ss shows it ('127.0.0.1:4200', '*:8083').
+    # Nothing when the VM cannot be asked.
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][int]$Port)
+    try {
+        $out = @(Invoke-AicSsh -State $State -Quiet -LogLevel Debug -Script "# Terrarium: what listens on port $Port`nss -Hltn 2>/dev/null | awk '{print `$4}'")
+    } catch { return $null }
+    return ,@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match "[:\]]$Port`$" })
+}
+
+function Test-AicHttpHostCheck {
+    # Web dev servers (Angular, Vite, webpack) refuse requests for a host name they do not know:
+    # ask the VM's port as another computer would ask the laptop. A message, or nothing.
+    param([Parameter(Mandatory)][string]$Ip, [Parameter(Mandatory)][int]$Port, [Parameter(Mandatory)][string]$HostName)
+    $body = $null
+    try {
+        $req = [Net.HttpWebRequest]::Create("http://${Ip}:$Port/")
+        $req.Host = $HostName; $req.Timeout = 3000; $req.ReadWriteTimeout = 3000; $req.AllowAutoRedirect = $false
+        $resp = $req.GetResponse()
+        try { $body = (New-Object IO.StreamReader $resp.GetResponseStream()).ReadToEnd() } finally { $resp.Close() }
+    } catch [Net.WebException] {
+        $r = $_.Exception.Response
+        if (-not $r) { return }
+        try { $body = (New-Object IO.StreamReader $r.GetResponseStream()).ReadToEnd() } catch { } finally { $r.Close() }
+    } catch { return }
+    if ("$body" -match 'Invalid Host header|Blocked request|is not allowed|Disallowed host|DisallowedHost') {
+        return "the app answers 'Invalid Host header' / 'Blocked request' for the name ${HostName}: let its dev server accept other host names (Angular: ng serve --host 0.0.0.0 --disable-host-check; Vite: server.allowedHosts; webpack: allowedHosts 'all'; Django: ALLOWED_HOSTS)"
     }
+}
+
+function Test-AicLanPorts {
+    <#
+    Checks every network port of the VM as far as this laptop can see: the firewall rule, Windows
+    listening, the VM's app listening on an address the laptop reaches, the host-name check of web
+    dev servers. Logs each finding; returns one object per port (Port, VmPort, Ok, Problems).
+    #>
+    param([Parameter(Position = 0)][string]$Name, $State)
+    if (-not $State) { $State = Get-AicState1 -Name $Name }
+    $net = @(Get-AicLanPorts $State)
+    if (-not $net.Count) { return @() }
+    $rule = Get-NetFirewallRule -Name (Get-AicLanPortsRuleName $State) -ErrorAction SilentlyContinue
+    $vm = Get-VM -Name $State.Name -ErrorAction SilentlyContinue
+    $running = $vm -and $vm.State -eq 'Running'
+    $hostName = $env:COMPUTERNAME.ToLower()
+    $res = @()
+    foreach ($f in $net) {
+        $h, $v = $f.Split(':')
+        $probs = @()
+        if (-not $rule -or "$($rule.Enabled)" -ne 'True') { $probs += 'the firewall rule is missing (Test makes it again)' }
+        elseif (@($rule | Get-NetFirewallPortFilter | ForEach-Object { $_.LocalPort }) -notcontains "$h") { $probs += 'the firewall rule does not have this port (Test makes it again)' }
+        if (-not (Get-NetTCPConnection -State Listen -LocalPort ([int]$h) -LocalAddress 0.0.0.0 -ErrorAction SilentlyContinue)) {
+            $probs += "Windows does not listen on port $h (the forward is missing: change and Apply the VM's settings again, or Restart-Service iphlpsvc)"
+        }
+        if (-not $running) { $probs += "$($State.Name) is not running" }
+        elseif (Test-AicTcpPort -Ip $State.Ip -Port ([int]$v) -TimeoutMs 1500) {
+            $m = Test-AicHttpHostCheck -Ip $State.Ip -Port ([int]$v) -HostName "${hostName}:$h"
+            if ($m) { $probs += $m }
+        } else {
+            $l = Get-AicVmListeners -State $State -Port ([int]$v)
+            if ($null -eq $l) { $probs += "nothing answers on port $v of the VM (and Terrarium could not ask the VM what listens there)" }
+            elseif (-not $l.Count) { $probs += "nothing listens on port $v in the VM yet - start the app" }
+            elseif (-not @($l | Where-Object { $_ -notmatch '^(127\.|\[::1\]|\[::ffff:127\.)' }).Count) {
+                $probs += "the app in the VM listens only on $($l -join ', ') - inside the VM only. Start it on 0.0.0.0, e.g. ng serve --host 0.0.0.0, npm run dev -- --host 0.0.0.0, uvicorn --host 0.0.0.0"
+            } else { $probs += "the app listens on $($l -join ', ') but does not answer the laptop - a firewall in the VM (ufw, nftables)?" }
+        }
+        $res += [pscustomobject]@{ Port = [int]$h; VmPort = [int]$v; Ok = -not $probs.Count; Problems = $probs }
+        if ($probs.Count) { foreach ($p in $probs) { Write-AicLog "Network port ${h}: $p" -Level Warn } }
+        else { Write-AicLog "Network port ${h}: OK - $($State.Name) answers on port $v" -Level Ok }
+    }
+    return $res
+}
+
+function Get-AicLanPortsInfo {
+    # The addresses other computers type, for the window and the log.
+    param([string]$Name, $State)
+    if (-not $State) { $State = Get-AicState1 -Name $Name }
+    $lan = Get-AicLanAddress
+    $list = @(Get-AicLanPortList $State)
+    return [pscustomobject]@{
+        Ports     = $list
+        On        = Test-AicLanPortsOn $State
+        Urls      = @($list | ForEach-Object { "http://$($lan.Name):$($_.Split(':')[0])" })
+        IpUrls    = @($list | ForEach-Object { $h = $_.Split(':')[0]; foreach ($a in $lan.Addresses) { "http://${a}:$h" } })
+        Addresses = $lan.Addresses
+        Public    = $lan.Public
+        PublicNetworks = $lan.PublicNetworks
+    }
+}
+
+function Write-AicLanPortsInfo {
+    param([Parameter(Mandatory)]$State, [switch]$NoTest)
+    $i = Get-AicLanPortsInfo -State $State
+    if (-not $i.On) { return }
+    Write-AicLog "From other computers on your network: $($i.Urls -join ', ')$(if ($i.IpUrls.Count) { "  (or $($i.IpUrls -join ', '))" }) - on this laptop localhost works too" -Level Ok
+    Write-AicLog 'Anyone on that network can open these ports. The app in the VM decides what they see: give it a password if it holds anything private.' -Level Info
+    if (-not $NoTest) { $null = Test-AicLanPorts -State $State }
+    Write-AicLanNetworkWarning
 }
 
 function Set-AicLinuxPassword {
@@ -1718,12 +1986,148 @@ echo $b64 | base64 -d | sudo chpasswd && echo PASSWORD-SET
     Write-AicLog "Password of $($State.User) changed" -Level Ok
 }
 
+# ---- Private/Update.ps1 ---------------------------------------------------------------
+# version.txt in the repository holds the newest released version (one line, e.g. 1.2.0).
+
+function ConvertFrom-AicVersionText {
+    # What version.txt says, compared with this Terrarium. Nothing when the text is not a version.
+    param([string]$Text)
+    $latest = @("$Text" -split "`n" | ForEach-Object { $_.Trim().Trim([char]0xFEFF).Trim() } | Where-Object { $_ }) | Select-Object -First 1
+    if ("$latest" -notmatch '^\d+(\.\d+){1,3}$') { return }
+    return [pscustomobject]@{
+        Current     = $script:AicVersion
+        Latest      = $latest
+        Newer       = ([version]$latest -gt [version]$script:AicVersion)
+        DownloadUrl = (Get-AicConfig).DownloadUrl
+    }
+}
+
+function Get-AicLatestVersion {
+    <#
+    .SYNOPSIS
+    Asks GitHub for the newest Terrarium version (version.txt in the repository) and compares it
+    with this one. Returns nothing when it cannot tell (e.g. offline), or when CheckForUpdates is
+    false in config.json (-Force asks anyway).
+    #>
+    [CmdletBinding()]
+    param([switch]$Force, [int]$TimeoutSec = 10)
+    $cfg = Get-AicConfig
+    if (-not $Force -and -not $cfg.CheckForUpdates) { return }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $r = Invoke-WebRequest -Uri $cfg.UpdateUrl -UseBasicParsing -TimeoutSec $TimeoutSec
+        $text = if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }
+        return ConvertFrom-AicVersionText $text
+    } catch { Write-Verbose "Update check: $($_.Exception.Message)"; return }
+}
+
 # ---- Private/Share.ps1 ----------------------------------------------------------------
-# Shared folder: a locked-down local account per VM that can open only that VM's share.
+# Shared folders: a locked-down local account per VM that can open only that VM's shares. A VM
+# can have several folders. Each is its own SMB share (AICage-<vm>, then AICage-<vm>.2, ...; VM
+# names have no dot) and appears in the VM as /mnt/<name> = ~/<name>; the first is usually
+# ~/shared. One account, one password and one firewall rule serve all of them.
+
+$script:AicMountNamePattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$'
+
+function Get-AicShares($State) {
+    # The VM's shared folders: Folder, Name (~/<Name> in the VM), ReadOnly, ShareName (SMB).
+    # VMs made before 1.2.0 keep one folder in SharedFolder/SharedReadOnly; it is ~/shared.
+    if ($State.PSObject.Properties['Shares']) { return @($State.Shares | Where-Object { $_ -and $_.Folder }) }
+    if ($State.PSObject.Properties['SharedFolder'] -and $State.SharedFolder) {
+        $sn = if ($State.PSObject.Properties['ShareName'] -and $State.ShareName) { $State.ShareName } else { "AICage-$($State.Name)" }
+        return @([pscustomobject][ordered]@{ Folder = $State.SharedFolder; Name = 'shared'; ReadOnly = [bool]$State.SharedReadOnly; ShareName = $sn })
+    }
+    return @()
+}
+
+function Set-AicShares {
+    # Stores the list; SharedFolder/SharedReadOnly keep the first folder for older Terrarium versions.
+    param([Parameter(Mandatory)]$State, [AllowEmptyCollection()][object[]]$Shares)
+    $list = @($Shares | Where-Object { $_ } | ForEach-Object {
+        [pscustomobject][ordered]@{ Folder = $_.Folder; Name = $_.Name; ReadOnly = [bool]$_.ReadOnly; ShareName = $_.ShareName }
+    })
+    $first = $list | Select-Object -First 1
+    $State | Add-Member -NotePropertyName Shares -NotePropertyValue $list -Force
+    $State | Add-Member -NotePropertyName SharedFolder -NotePropertyValue $(if ($first) { $first.Folder } else { $null }) -Force
+    $State | Add-Member -NotePropertyName SharedReadOnly -NotePropertyValue $(if ($first) { $first.ReadOnly } else { $false }) -Force
+}
 
 function Test-AicHasShare($State) {
-    # A VM made without a shared folder (or whose folder was taken away) sees nothing of the laptop.
-    return [bool]($State.PSObject.Properties['SharedFolder'] -and $State.SharedFolder)
+    # A VM made without a shared folder (or whose folders were taken away) sees nothing of the laptop.
+    return [bool](@(Get-AicShares $State).Count)
+}
+
+function Format-AicShare($Share) { return "$($Share.Folder) = ~/$($Share.Name)$(if ($Share.ReadOnly) { ' (read-only)' })" }
+
+function ConvertTo-AicMountName {
+    <#
+    .SYNOPSIS
+    The name a folder gets in the VM (~/<name>) unless you choose one: its own name, simplified to
+    letters, digits, dots and dashes (e.g. "D:\My Photos" -> my-photos).
+    #>
+    param([Parameter(Mandatory)][string]$Folder)
+    $leaf = Split-Path $Folder.TrimEnd('\') -Leaf
+    $n = $leaf.Normalize([Text.NormalizationForm]::FormD) -replace '\p{Mn}', ''
+    $n = $n.Replace([string][char]0x142, 'l').Replace([string][char]0x141, 'L').ToLower()
+    $n = ($n -replace '[^a-z0-9._-]+', '-').Trim('-', '.', '_')
+    if ($n.Length -gt 32) { $n = $n.Substring(0, 32).Trim('-', '.', '_') }
+    if (-not $n) { $n = 'folder' }
+    return $n
+}
+
+function ConvertTo-AicShareList {
+    # Folders as given to New-AicVm / Set-AicVm: paths, or @{ Folder = ...; Name = ...; ReadOnly = ... }.
+    # Checks them and returns Folder/Name/ReadOnly/ShareName. A folder the VM already has keeps its
+    # SMB share and, unless given, its name and read-only (matched by ShareName, folder, then name).
+    # Names not given: the first folder is ~/shared, the others are named after the folder.
+    param([AllowEmptyCollection()][object[]]$Items, $ReadOnly = $null, [Parameter(Mandatory)][string]$VmName, [object[]]$Old = @())
+    $Old = @($Old | Where-Object { $_ })
+    $get = {
+        param($o, $k)
+        if ($o -is [Collections.IDictionary]) { if ($o.Contains($k)) { return $o[$k] } }
+        elseif ($o.PSObject.Properties[$k]) { return $o.$k }
+        return $null
+    }
+    $list = @()
+    foreach ($it in @($Items | Where-Object { $_ })) {
+        $e = [pscustomobject][ordered]@{ Folder = $null; Name = $null; ReadOnly = $ReadOnly; ShareName = $null; Match = $null }
+        if ($it -is [string]) { $e.Folder = $it }
+        else {
+            $e.Folder = & $get $it 'Folder'; $e.Name = & $get $it 'Name'; $e.ShareName = & $get $it 'ShareName'
+            $r = & $get $it 'ReadOnly'; if ($null -ne $r) { $e.ReadOnly = [bool]$r }
+        }
+        if (-not "$($e.Folder)".Trim()) { throw 'A shared folder needs a path.' }
+        $e.Folder = Assert-AicSafeFolder "$($e.Folder)".Trim()
+        if ($e.Name) { $e.Name = "$($e.Name)".Trim() }
+        if (@($list | Where-Object { $_.Folder -ieq $e.Folder }).Count) { throw "$($e.Folder) is listed twice." }
+        $list += $e
+    }
+    $free = { param($o) -not @($list | Where-Object { $_.Match -eq $o }).Count }
+    foreach ($e in $list) { if ($e.ShareName) { $e.Match = $Old | Where-Object { $_.ShareName -eq $e.ShareName -and (& $free $_) } | Select-Object -First 1 } }
+    foreach ($e in $list) { if (-not $e.Match) { $e.Match = $Old | Where-Object { $_.Folder -ieq $e.Folder -and (& $free $_) } | Select-Object -First 1 } }
+    foreach ($e in $list) { if (-not $e.Name -and $e.Match) { $e.Name = $e.Match.Name } }
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $e = $list[$i]
+        if ($e.Name) { continue }
+        $base = if ($i -eq 0) { 'shared' } else { ConvertTo-AicMountName $e.Folder }
+        $n = $base; $k = 2
+        while (@($list | Where-Object { $_.Name -eq $n }).Count) { $n = "$base-$k"; $k++ }
+        $e.Name = $n
+    }
+    foreach ($e in $list) {
+        if ($e.Name -notmatch $script:AicMountNamePattern) { throw "Name in the VM '$($e.Name)': letters, digits, dots, dashes and underscores, up to 32, starting with a letter or digit." }
+        if (@($list | Where-Object { $_.Name -eq $e.Name }).Count -gt 1) { throw "Two folders cannot both be ~/$($e.Name) in the VM." }
+    }
+    foreach ($e in $list) { if (-not $e.Match) { $e.Match = $Old | Where-Object { $_.Name -eq $e.Name -and (& $free $_) } | Select-Object -First 1 } }
+    $used = @($Old | ForEach-Object { $_.ShareName })
+    foreach ($e in $list) {
+        if ($null -eq $e.ReadOnly) { $e.ReadOnly = if ($e.Match) { [bool]$e.Match.ReadOnly } else { $false } }
+        if ($e.Match) { $e.ShareName = $e.Match.ShareName; continue }
+        $base = "AICage-$VmName"; $n = $base; $k = 2
+        while ($used -contains $n) { $n = "$base.$k"; $k++ }
+        $e.ShareName = $n; $used += $n
+    }
+    return @($list | ForEach-Object { [pscustomobject][ordered]@{ Folder = $_.Folder; Name = $_.Name; ReadOnly = [bool]$_.ReadOnly; ShareName = $_.ShareName } })
 }
 
 $script:AicDenyRights = @('SeDenyInteractiveLogonRight', 'SeDenyRemoteInteractiveLogonRight', 'SeDenyBatchLogonRight', 'SeDenyServiceLogonRight')
@@ -1791,7 +2195,8 @@ function Get-AicShareWarnings {
 }
 
 function New-AicShare {
-    # Creates the account, folder permission, SMB share and firewall rule. Returns the password.
+    # Creates the account, the folders' permissions, the SMB shares and the firewall rule.
+    # Returns the password.
     param([Parameter(Mandatory)]$State)
     $acct = $State.ShareAccount
     $pw = New-AicPassword 24
@@ -1818,114 +2223,119 @@ function New-AicShare {
     Write-AicLog "Deny logon rights for $acct`: $($script:AicDenyRights -join ', ')" -Level Cmd
     [AiCage.Native.Lsa]::AddRights($sid, $script:AicDenyRights)
 
-    Publish-AicShare -State $State -Sid $sid
+    foreach ($sh in @(Get-AicShares $State)) { Publish-AicShare -State $State -Share $sh -Sid $sid }
     New-AicShareFirewallRule -State $State
     return $pw
 }
 
 function Publish-AicShare {
-    # Folder permission for the share account and the SMB share itself (replaced if it exists).
-    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Sid)
-    $sid = $Sid
+    # One folder: permission for the share account and the SMB share itself (replaced if it exists).
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Share, [Parameter(Mandatory)][string]$Sid)
     $acct = $State.ShareAccount
-    $folder = $State.SharedFolder
+    $folder = $Share.Folder
+    $name = $Share.ShareName
     if (-not (Test-Path -LiteralPath $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
-    $perm = if ($State.SharedReadOnly) { 'RX' } else { 'M' }
-    Invoke-AicNative -FilePath 'icacls.exe' -ArgumentList @($folder, '/grant', "*${sid}:(OI)(CI)$perm") -Quiet | Out-Null
+    $perm = if ($Share.ReadOnly) { 'RX' } else { 'M' }
+    Invoke-AicNative -FilePath 'icacls.exe' -ArgumentList @($folder, '/grant', "*${Sid}:(OI)(CI)$perm") -Quiet | Out-Null
 
-    $existing = Get-SmbShare -Name $State.ShareName -ErrorAction SilentlyContinue
-    if ($existing) { Remove-SmbShare -Name $State.ShareName -Force }
+    $existing = Get-SmbShare -Name $name -ErrorAction SilentlyContinue
+    if ($existing) { Remove-SmbShare -Name $name -Force }
     $full = "$env:COMPUTERNAME\$acct"
-    if ($State.SharedReadOnly) {
-        Write-AicLog "New-SmbShare -Name $($State.ShareName) -Path '$folder' -ReadAccess $full" -Level Cmd
-        New-SmbShare -Name $State.ShareName -Path $folder -ReadAccess $full -CachingMode None -Description "Terrarium VM $($State.Name)" | Out-Null
+    $desc = "Terrarium VM $($State.Name): ~/$($Share.Name)"
+    if ($Share.ReadOnly) {
+        Write-AicLog "New-SmbShare -Name $name -Path '$folder' -ReadAccess $full" -Level Cmd
+        New-SmbShare -Name $name -Path $folder -ReadAccess $full -CachingMode None -Description $desc | Out-Null
     } else {
-        Write-AicLog "New-SmbShare -Name $($State.ShareName) -Path '$folder' -ChangeAccess $full" -Level Cmd
-        New-SmbShare -Name $State.ShareName -Path $folder -ChangeAccess $full -CachingMode None -Description "Terrarium VM $($State.Name)" | Out-Null
+        Write-AicLog "New-SmbShare -Name $name -Path '$folder' -ChangeAccess $full" -Level Cmd
+        New-SmbShare -Name $name -Path $folder -ChangeAccess $full -CachingMode None -Description $desc | Out-Null
     }
     # Only our account may use the share (Windows sometimes adds Everyone).
-    Get-SmbShareAccess -Name $State.ShareName | Where-Object { $_.AccountName -ne $full } | ForEach-Object {
-        Write-AicLog "Revoke-SmbShareAccess -Name $($State.ShareName) -AccountName '$($_.AccountName)'" -Level Cmd
-        Revoke-SmbShareAccess -Name $State.ShareName -AccountName $_.AccountName -Force | Out-Null
+    Get-SmbShareAccess -Name $name | Where-Object { $_.AccountName -ne $full } | ForEach-Object {
+        Write-AicLog "Revoke-SmbShareAccess -Name $name -AccountName '$($_.AccountName)'" -Level Cmd
+        Revoke-SmbShareAccess -Name $name -AccountName $_.AccountName -Force | Out-Null
     }
 }
 
-function Set-AicShareFolder {
-    # Points the VM's share at another folder and/or switches read-only. The share keeps its name,
-    # so the VM only has to mount it again.
-    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Folder, [Parameter(Mandatory)][bool]$ReadOnly, [bool]$Running)
-    $user = Get-LocalUser -Name $State.ShareAccount -ErrorAction SilentlyContinue
-    if (-not $user) { throw "The share account $($State.ShareAccount) is missing - re-create the VM." }
-    $sid = $user.SID.Value
-    $old = $State.SharedFolder
-    if ($old -and ($old -ine $Folder -or [bool]$State.SharedReadOnly -ne $ReadOnly) -and (Test-Path -LiteralPath $old)) {
-        Write-AicLog "icacls $old /remove $($State.ShareAccount)" -Level Cmd
-        Invoke-AicNative -FilePath 'icacls.exe' -ArgumentList @($old, '/remove', "*$sid") -Quiet -OkExitCodes 0, 1332 | Out-Null
+function Unpublish-AicShare {
+    # One folder: the SMB share and the share account's permission on the folder (files stay).
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Share, [string]$Sid)
+    if (Get-SmbShare -Name $Share.ShareName -ErrorAction SilentlyContinue) {
+        Write-AicLog "Remove-SmbShare $($Share.ShareName)" -Level Cmd
+        Remove-SmbShare -Name $Share.ShareName -Force
     }
-    $State.SharedFolder = $Folder
-    $State.SharedReadOnly = $ReadOnly
-    Publish-AicShare -State $State -Sid $sid
+    if ($Sid -and (Test-Path -LiteralPath $Share.Folder)) {
+        Write-AicLog "icacls $($Share.Folder) /remove $($State.ShareAccount)" -Level Cmd
+        Invoke-AicNative -FilePath 'icacls.exe' -ArgumentList @($Share.Folder, '/remove', "*$Sid") -Quiet -OkExitCodes 0, 1332 | Out-Null
+    }
+}
+
+function Sync-AicVmMounts {
+    # Brings the running VM's mounts in line with its list of shared folders (see AicMountSyncScript).
+    param([Parameter(Mandatory)]$State, [string]$Password, [switch]$RemoveCredentials)
+    $creds = ''
+    if ($Password) { $creds = "(umask 077; printf 'username=%s\npassword=%s\n' '$($State.ShareAccount)' '$Password' > /root/.smb-aicage)" }
+    elseif ($RemoveCredentials) { $creds = 'rm -f /root/.smb-aicage' }
+    $out = Invoke-AicSsh -State $State -Script @"
+set -e
+sudo -n true 2>/dev/null || { echo 'sudo needs a password in this VM - Terrarium cannot change its shared folders'; exit 1; }
+sudo bash -s <<'AICAGE'
+set -u
+USER_NAME='$($State.User)'; HOST_IP='$(Get-AicHostIp)'
+log() { echo "aicage: `$*"; }
+$creds
+$(New-AicMountSyncScript -State $State)
+AICAGE
+"@
+    foreach ($l in @($out | Where-Object { "$_" -match 'WARNING: (.*)' })) { Write-AicLog "In the VM: $($Matches[1])" -Level Warn }
+}
+
+function Set-AicVmShares {
+    # Makes the VM's shared folders exactly $Shares (from ConvertTo-AicShareList): the laptop side,
+    # then the mounts in the VM. Adding a folder, renaming it in the VM or switching read-only needs
+    # the VM running; pointing a folder elsewhere or taking it away also works with the VM off.
+    param([Parameter(Mandatory)]$State, [AllowEmptyCollection()][object[]]$Shares, [bool]$Running)
+    $old = @(Get-AicShares $State)
+    $new = @($Shares | Where-Object { $_ })
+    $same = { param($a, $b) $a -and $b -and $a.Folder -ieq $b.Folder -and [bool]$a.ReadOnly -eq [bool]$b.ReadOnly }
+    $byName = { param($list, $sn) $list | Where-Object { $_.ShareName -eq $sn } | Select-Object -First 1 }
+    $needVm = $false
+    foreach ($e in $new) {
+        $o = & $byName $old $e.ShareName
+        if (-not $o -or $o.Name -ne $e.Name -or [bool]$o.ReadOnly -ne [bool]$e.ReadOnly) { $needVm = $true }
+    }
+    if ($needVm -and -not $Running) { throw 'Start the VM to add a shared folder, rename it in the VM or switch read-only.' }
+
+    if (-not $new.Count) {
+        Remove-AicShare -State $State
+        Set-AicShares -State $State -Shares @()
+        Save-AicState $State
+        Set-AicNoShareRule -State $State
+        if ($Running) {
+            try { Sync-AicVmMounts -State $State -RemoveCredentials }
+            catch { Write-AicLog "The VM's mount entries stay (they cannot log in any more): $($_.Exception.Message)" -Level Warn }
+        } else { Write-AicLog 'The VM is off: its mount entries stay, but the account behind them is gone' -Level Debug }
+        return
+    }
+
+    $pw = $null
+    if (-not $old.Count) {
+        Set-AicShares -State $State -Shares $new
+        Set-AicNoShareRule -State $State
+        $pw = New-AicShare -State $State
+    } else {
+        $user = Get-LocalUser -Name $State.ShareAccount -ErrorAction SilentlyContinue
+        if (-not $user) { throw "The share account $($State.ShareAccount) is missing - re-create the VM." }
+        $sid = $user.SID.Value
+        # All removals first: a folder may move from one entry to another.
+        foreach ($o in $old) { if (-not (& $same $o (& $byName $new $o.ShareName))) { Unpublish-AicShare -State $State -Share $o -Sid $sid } }
+        foreach ($e in $new) { if (-not (& $same $e (& $byName $old $e.ShareName))) { Publish-AicShare -State $State -Share $e -Sid $sid } }
+        Set-AicShares -State $State -Shares $new
+    }
     Save-AicState $State
     if ($Running) {
-        $ro = if ($ReadOnly) { '1' } else { '0' }
-        Invoke-AicSsh -State $State -Script @"
-set -e
-RO=$ro
-if [ "`$RO" = 1 ]; then sudo sed -i -E '/ \/mnt\/shared cifs /{/ cifs ro,/!s/ cifs / cifs ro,/}' /etc/fstab
-else sudo sed -i -E '/ \/mnt\/shared cifs /s/ cifs ro,/ cifs /' /etc/fstab; fi
-sudo systemctl daemon-reload
-sudo umount -l /mnt/shared 2>/dev/null || true
-sudo systemctl restart mnt-shared.automount
-ls /mnt/shared >/dev/null
-echo "shared folder mounted again"
-"@ | Out-Null
+        Sync-AicVmMounts -State $State -Password $pw
         Test-AicShareRoundTrip -State $State
     }
-}
-
-function Add-AicVmShare {
-    # Gives a VM made without a shared folder one: account, share and firewall rule on the laptop,
-    # then the password and the mount in the running VM (as at the first boot).
-    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Folder, [bool]$ReadOnly)
-    $State | Add-Member -NotePropertyName SharedFolder -NotePropertyValue $Folder -Force
-    $State | Add-Member -NotePropertyName SharedReadOnly -NotePropertyValue $ReadOnly -Force
-    Set-AicNoShareRule -State $State
-    $pw = New-AicShare -State $State
-    Save-AicState $State
-    $ro = if ($ReadOnly) { '1' } else { '0' }
-    Invoke-AicSsh -State $State -Script @"
-set -e
-sudo -n true 2>/dev/null || { echo 'sudo needs a password in this VM - cannot add the shared folder'; exit 1; }
-sudo bash -s <<'AICAGE'
-USER_NAME='$($State.User)'; HOST_IP='$(Get-AicHostIp)'; SHARE='$($State.ShareName)'; RO='$ro'
-log() { echo "aicage: `$*"; }
-(umask 077; printf 'username=%s\npassword=%s\n' '$($State.ShareAccount)' '$pw' > /root/.smb-aicage)
-$script:AicMountScript
-AICAGE
-"@ | Out-Null
-    Test-AicShareRoundTrip -State $State
-}
-
-function Remove-AicVmShare {
-    # Takes the shared folder away: the laptop side always, the mount in the VM when it runs.
-    param([Parameter(Mandatory)]$State, [bool]$Running)
-    Remove-AicShare -State $State
-    if ($Running) {
-        Invoke-AicSsh -State $State -Script @'
-set -e
-sudo -n true 2>/dev/null || { echo 'sudo needs a password - the mount entry stays (it cannot log in any more)'; exit 0; }
-sudo umount -l /mnt/shared 2>/dev/null || true
-sudo sed -i '\| /mnt/shared cifs |d' /etc/fstab
-sudo systemctl daemon-reload
-sudo rm -f /root/.smb-aicage
-[ -L "$HOME/shared" ] && rm -f "$HOME/shared"
-echo "shared folder removed"
-'@ | Out-Null
-    } else { Write-AicLog 'The VM is off: its mount entry stays, but the account behind it is gone' -Level Debug }
-    $State.SharedFolder = $null
-    $State.SharedReadOnly = $false
-    Save-AicState $State
-    Set-AicNoShareRule -State $State
 }
 
 function New-AicShareFirewallRule {
@@ -1955,26 +2365,24 @@ function Set-AicNoShareRule {
 }
 
 function Remove-AicShare {
+    # Everything of the laptop side: firewall rules, SMB shares, folder permissions, account.
     # Tolerant of partial setups: each piece is removed if it exists.
     param([Parameter(Mandatory)]$State)
     foreach ($rule in @(Get-NetFirewallRule -Name "AICage-SMB-$($State.Name)", "AICage-NoSMB-$($State.Name)" -ErrorAction SilentlyContinue)) {
         Write-AicLog "Remove firewall rule $($rule.Name)" -Level Cmd; $rule | Remove-NetFirewallRule
     }
-
-    if (Get-SmbShare -Name $State.ShareName -ErrorAction SilentlyContinue) {
-        Write-AicLog "Remove-SmbShare $($State.ShareName)" -Level Cmd
-        Remove-SmbShare -Name $State.ShareName -Force
-    }
-
     $user = Get-LocalUser -Name $State.ShareAccount -ErrorAction SilentlyContinue
+    $sid = if ($user) { $user.SID.Value } else { $null }
+    foreach ($sh in @(Get-AicShares $State)) { Unpublish-AicShare -State $State -Share $sh -Sid $sid }
+    # Shares a stopped change may have left behind.
+    foreach ($sm in @(Get-SmbShare -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "AICage-$($State.Name)" -or $_.Name -match "^AICage-$([regex]::Escape($State.Name))\.\d+$" })) {
+        Write-AicLog "Remove-SmbShare $($sm.Name)" -Level Cmd
+        Remove-SmbShare -Name $sm.Name -Force
+    }
     if ($user) {
         Initialize-AicNative
-        $sid = $user.SID.Value
         Write-AicLog "Remove user rights and account $($State.ShareAccount)" -Level Cmd
         [AiCage.Native.Lsa]::RemoveAllRights($sid)
-        if ((Test-AicHasShare $State) -and (Test-Path -LiteralPath $State.SharedFolder)) {
-            Invoke-AicNative -FilePath 'icacls.exe' -ArgumentList @($State.SharedFolder, '/remove', "*$sid") -Quiet -OkExitCodes 0, 1332 | Out-Null
-        }
         Remove-LocalUser -SID $user.SID
     }
 }
@@ -2455,11 +2863,14 @@ function Show-AiCage {
   Test-AicVm agent1                check the isolation from inside the VM
   Debug-AicVm agent1               why the VM does not answer (or did not, before a restart)
   Set-AicVm agent1 -MemoryMaxMB 3072 -AutoStart $false
-  Set-AicVm agent1 -SharedFolder D:\Work\agent1   change the shared folder (-NoSharedFolder: none)
+  Set-AicVm agent1 -SharedFolder D:\Work\agent1, E:\Photos   shared folders: ~/shared, ~/photos
+                                   (-NoSharedFolder: none; Get-Help Set-AicVm -Parameter SharedFolder)
   Set-AicVm agent1 -Clipboard $true   copy and paste with the desktop (both ways)
   Set-AicVm agent1 -Ports 8080,3000:80   localhost:8080 on this laptop -> port 8080 in the VM
   Set-AicVm agent1 -DesktopSize 1920x1080   desktop size (Fit: window that fits the screen, Full)
   Set-AicVm agent1 -LanSshPort 22   PuTTY from other PCs: putty ai@<this laptop>
+  Set-AicVm agent1 -LanPorts 4200,8083   other PCs open http://<this laptop>:4200 (-LanPortsOn $false: off)
+  Set-AicLanNetworkPrivate         your own network is Public in Windows: make it Private
   Install-AicTool agent1 -Tool Desktop   add Docker, ClaudeCode, Codex or Desktop later
   Start-AicVm / Stop-AicVm / Restart-AicVm agent1   (Restart-AicVm -Force: hard reset)
   Move-AicVm agent1 -To Home       move the VM to your user folder (-To Program: back)
@@ -2526,7 +2937,16 @@ function Invoke-AicVmCheck {
         if ($other) { Write-AicLog "Isolation OK, but $other other test(s) failed (see above)" -Level Warn }
         else { Write-AicLog "All tests passed ($($State.Isolation) isolation)" -Level Ok }
     }
-    if (Get-AicLanSshPort $State) { Write-AicLog "Note: $($State.Name) accepts SSH logins from the local network on port $(Get-AicLanSshPort $State) (Settings - Advanced)" -Level Warn }
+    if (Get-AicLanSshPort $State) {
+        Write-AicLog "Note: $($State.Name) accepts SSH logins from the local network on port $(Get-AicLanSshPort $State) (Settings - Advanced)" -Level Warn
+    }
+    $net = @(Get-AicLanPorts $State)
+    if ($net.Count) {
+        Set-AicLanPortsRule -State $State
+        Write-AicLog "Note: other computers on the local network reach $($State.Name) on port(s) $(@($net | ForEach-Object { $_.Split(':')[0] }) -join ', ') (Settings - Ports - Also my network)" -Level Warn
+        $null = Test-AicLanPorts -State $State
+    }
+    if ((Get-AicLanSshPort $State) -or $net.Count) { Write-AicLanNetworkWarning }
     return $results
 }
 
@@ -2540,6 +2960,7 @@ function Repair-AicVm {
     if ((Test-AicHasShare $State) -and -not (Get-NetFirewallRule -Name "AICage-SMB-$($State.Name)" -ErrorAction SilentlyContinue)) { New-AicShareFirewallRule -State $State }
     Set-AicNoShareRule -State $State
     Set-AicLanSshRule -State $State
+    Set-AicLanPortsRule -State $State
 }
 
 function Test-AicQuarantined($State) { return [bool]($State.PSObject.Properties['Quarantined'] -and $State.Quarantined) }
@@ -2633,7 +3054,7 @@ exit 0
     if (-not (Test-AicHasShare $s)) { return $results }
     try {
         Test-AicShareRoundTrip -State $s
-        Write-AicLog 'PASS  Shared folder works in both directions' -Level Ok
+        Write-AicLog "PASS  Shared folder$(if (@(Get-AicShares $s).Count -gt 1) { 's' }) work$(if (@(Get-AicShares $s).Count -le 1) { 's' }) in both directions" -Level Ok
         $results = @($results) + [pscustomobject]@{ Test = 'Shared folder round trip'; Expected = 'ok'; Actual = 'ok'; Status = 'PASS' }
     } catch {
         Write-AicLog "FAIL  Shared folder: $($_.Exception.Message)" -Level Error
@@ -2796,10 +3217,18 @@ function Update-AicProtection {
 function New-AicVm {
     <#
     .SYNOPSIS
-    Creates a ready-to-use, isolated Debian 13 VM: network, shared folder, user, SSH key, autostart.
+    Creates a ready-to-use, isolated Debian 13 VM: network, shared folders, user, SSH key, autostart.
+    .PARAMETER SharedFolder
+    Folders of this laptop the VM sees. The first is ~/shared in the VM, the others ~/<folder name>.
+    A folder can also be @{ Folder = 'E:\Photos'; Name = 'pics'; ReadOnly = $true } (~/pics).
+    Without it: a new folder in Terrarium's data\shared.
+    .PARAMETER SharedReadOnly
+    The VM may only read the folders (those without their own ReadOnly).
 
     .EXAMPLE
     New-AicVm -Name agent1 -SharedFolder C:\AICage\shared\agent1
+    .EXAMPLE
+    New-AicVm -Name agent1 -SharedFolder D:\Work\agent1, @{ Folder = 'E:\Photos'; ReadOnly = $true }
     #>
     [CmdletBinding()]
     param(
@@ -2811,7 +3240,7 @@ function New-AicVm {
         [ValidateRange(256, 262144)][int]$MemoryMaxMB = 2048,
         [ValidateRange(1, 64)][int]$Cpu = 2,
         [ValidateRange(4, 2048)][int]$DiskGB = 30,
-        [string]$SharedFolder,
+        [object[]]$SharedFolder,
         [switch]$SharedReadOnly,
         [switch]$NoSharedFolder,
         [bool]$AutoStart = $true,
@@ -2854,17 +3283,17 @@ function New-AicVm {
     $setupScript = $null
     if ($SetupScriptPath) { $setupScript = Get-Content -LiteralPath $SetupScriptPath -Raw }
     if ((Get-AicLocations) -notcontains $Location) { $Location = 'Home' }
-    if ($NoSharedFolder) { $SharedFolder = $null; $SharedReadOnly = $false }
-    else {
-        if (-not $SharedFolder) { $SharedFolder = Join-Path (Get-AicPath Shared -Location $Location) $Name }
-        $SharedFolder = Assert-AicSafeFolder $SharedFolder
+    $shares = @()
+    if (-not $NoSharedFolder) {
+        if (-not @($SharedFolder | Where-Object { $_ }).Count) { $SharedFolder = @(Join-Path (Get-AicPath Shared -Location $Location) $Name) }
+        $shares = @(ConvertTo-AicShareList -Items $SharedFolder -ReadOnly ([bool]$SharedReadOnly) -VmName $Name)
     }
     if (-not $TimeZone) { $TimeZone = Get-AicDefaultTimeZone }
     if (-not $Keyboard) { $Keyboard = Get-AicDefaultKeyboard }
 
     [void](Get-AicPath Data -Location $Location)   # before Start-AicLog, so it gets protected like the rest
     Start-AicLog "create-$Name"
-    if ($SharedFolder) { foreach ($w in @(Get-AicShareWarnings $SharedFolder)) { Write-AicLog "Shared folder: $w" -Level Warn } }
+    foreach ($sh in $shares) { foreach ($w in @(Get-AicShareWarnings $sh.Folder)) { Write-AicLog "Shared folder $($sh.Folder): $w" -Level Warn } }
     $cfg = Get-AicConfig
     $total = [Diagnostics.Stopwatch]::StartNew()
 
@@ -2875,16 +3304,15 @@ function New-AicVm {
         User           = $User
         ShareAccount   = "aic-$Name"
         ShareName      = "AICage-$Name"
-        SharedFolder   = $SharedFolder
-        SharedReadOnly = [bool]$SharedReadOnly
         Isolation      = $Isolation
         Status         = 'creating'
         Created        = (Get-Date).ToString('s')
         Image          = $null
         ToolVersion    = $script:AicVersion
     }
-    Write-AicLog ("Settings: user={0} RAM={1}/{2}/{3} MB (min/startup/max) CPU={4} disk={5} GB share='{6}'{7} autostart={8} isolation={9} tz={10} kb={11}" -f `
-        $User, $MemoryMinMB, $MemoryStartupMB, $MemoryMaxMB, $Cpu, $DiskGB, $SharedFolder, $(if ($SharedReadOnly) { ' (read-only)' } else { '' }), $AutoStart, $Isolation, $TimeZone, $Keyboard) -Level Info
+    Set-AicShares -State $state -Shares $shares
+    Write-AicLog ("Settings: user={0} RAM={1}/{2}/{3} MB (min/startup/max) CPU={4} disk={5} GB shares='{6}' autostart={7} isolation={8} tz={9} kb={10}" -f `
+        $User, $MemoryMinMB, $MemoryStartupMB, $MemoryMaxMB, $Cpu, $DiskGB, (@($shares | ForEach-Object { Format-AicShare $_ }) -join '; '), $AutoStart, $Isolation, $TimeZone, $Keyboard) -Level Info
 
     try {
         Invoke-AicStep 'Host network (virtual switch, host address, NAT)' { Initialize-AicHostNetwork }
@@ -2909,8 +3337,8 @@ function New-AicVm {
         $pub = Invoke-AicStep 'SSH key' { New-AicSshKey -Name $Name -Location $Location }
 
         $sharePw = $null
-        if ($SharedFolder) {
-            $sharePw = Invoke-AicStep "Shared folder $SharedFolder (account $($state.ShareAccount), share, firewall rule)" { New-AicShare -State $state }
+        if ($shares.Count) {
+            $sharePw = Invoke-AicStep "Shared folder$(if ($shares.Count -gt 1) { 's' }) $(@($shares | ForEach-Object { $_.Folder }) -join ', ') (account $($state.ShareAccount), share, firewall rule)" { New-AicShare -State $state }
             Save-AicState $state
         } else {
             Write-AicLog 'No shared folder: the VM sees no folder of this laptop and cannot reach its file sharing' -Level Info
@@ -3009,8 +3437,8 @@ function New-AicVm {
         else { Write-AicLog ('VM {0} is ready in {1:n0} min {2:n0} s.' -f $Name, [math]::Floor($total.Elapsed.TotalMinutes), $total.Elapsed.Seconds) -Level Ok }
         Write-AicLog "  Connect:        Connect-AicVm $Name    (or: ssh -F `"$sshCfg`" $Name)" -Level Info
         Write-AicLog "  PuTTY:          host $($state.Ip), user $User, your password" -Level Info
-        if ($SharedFolder) { Write-AicLog "  Shared folder:  $SharedFolder  =  ~/shared in the VM" -Level Info }
-        else { Write-AicLog '  Shared folder:  none (Settings can add one)' -Level Info }
+        foreach ($sh in $shares) { Write-AicLog "  Shared folder:  $($sh.Folder)  =  ~/$($sh.Name) in the VM$(if ($sh.ReadOnly) { ' (read-only)' })" -Level Info }
+        if (-not $shares.Count) { Write-AicLog '  Shared folder:  none (Settings can add one)' -Level Info }
         Write-AicLog "  Log:            $(Get-AicLogPath)" -Level Info
         return Get-AicVm -Name $Name
     } catch {
@@ -3085,21 +3513,25 @@ exit `$rc
 }
 
 function Test-AicShareRoundTrip {
+    # Every folder: the VM writes and the file appears on the laptop (read-only: the other way).
     param([Parameter(Mandatory)]$State)
-    $token = [guid]::NewGuid().ToString('N').Substring(0, 12)
-    $hostFile = Join-Path $State.SharedFolder ".aicage-check-$token"
-    if ($State.SharedReadOnly) {
-        Set-Content -LiteralPath $hostFile -Value $token -Encoding Ascii
-        try {
-            $out = Invoke-AicSsh -State $State -Script "cat ~/shared/.aicage-check-$token" -Quiet
-            if (($out -join '') -notmatch $token) { throw 'The VM cannot read the shared folder.' }
-            Write-AicLog 'VM reads the shared folder (read-only)' -Level Debug
-        } finally { Remove-Item -LiteralPath $hostFile -Force -ErrorAction SilentlyContinue }
-    } else {
-        Invoke-AicSsh -State $State -Script "echo $token > ~/shared/.aicage-check-$token" -Quiet | Out-Null
-        if (-not (Test-Path -LiteralPath $hostFile)) { throw "The VM wrote to ~/shared but $hostFile did not appear." }
-        Remove-Item -LiteralPath $hostFile -Force
-        Write-AicLog "VM writes to ~/shared and the file appears in $($State.SharedFolder)" -Level Debug
+    foreach ($sh in @(Get-AicShares $State)) {
+        $token = [guid]::NewGuid().ToString('N').Substring(0, 12)
+        $hostFile = Join-Path $sh.Folder ".aicage-check-$token"
+        $vmFile = "/mnt/$($sh.Name)/.aicage-check-$token"
+        if ($sh.ReadOnly) {
+            Set-Content -LiteralPath $hostFile -Value $token -Encoding Ascii
+            try {
+                $out = Invoke-AicSsh -State $State -Script "cat $vmFile" -Quiet
+                if (($out -join '') -notmatch $token) { throw "The VM cannot read ~/$($sh.Name)." }
+                Write-AicLog "VM reads ~/$($sh.Name) (read-only)" -Level Debug
+            } finally { Remove-Item -LiteralPath $hostFile -Force -ErrorAction SilentlyContinue }
+        } else {
+            Invoke-AicSsh -State $State -Script "echo $token > $vmFile" -Quiet | Out-Null
+            if (-not (Test-Path -LiteralPath $hostFile)) { throw "The VM wrote to ~/$($sh.Name) but $hostFile did not appear." }
+            Remove-Item -LiteralPath $hostFile -Force
+            Write-AicLog "VM writes to ~/$($sh.Name) and the file appears in $($sh.Folder)" -Level Debug
+        }
     }
 }
 
@@ -3130,6 +3562,7 @@ function Get-AicVm {
                 Isolation    = $s.Isolation
                 SharedFolder = $s.SharedFolder
                 SharedReadOnly = [bool]$s.SharedReadOnly
+                Shares       = @(Get-AicShares $s)
                 Location     = Get-AicStateLocation $s
                 StoredIn     = Split-Path (Split-Path (Get-AicStatePath -Name $s.Name -Location (Get-AicStateLocation $s)))
                 Uptime       = if ($vm) { $vm.Uptime } else { $null }
@@ -3143,6 +3576,8 @@ function Get-AicVm {
                 Clipboard    = Test-AicClipboard $s
                 DesktopSize  = Get-AicDesktopSize $s
                 LanSshPort   = Get-AicLanSshPort $s
+                LanPorts     = @(Get-AicLanPorts $s)
+                LanPortList  = @(Get-AicLanPortList $s)
             }
         }
     }
@@ -3160,20 +3595,38 @@ function Set-AicVm {
     Plays the desktop's sound on this laptop (from the next Remote Desktop connection on).
     .PARAMETER Clipboard
     Copy and paste between this laptop and the desktop, both ways (from the next connection on).
+    .PARAMETER SharedFolder
+    The VM's shared folders from now on - the whole list; folders left out are taken away. Paths or
+    @{ Folder = 'E:\Photos'; Name = 'pics'; ReadOnly = $true }. A folder the VM has keeps its name
+    in the VM; new ones: the first is ~/shared, the others ~/<folder name>. Adding a folder,
+    renaming it or switching read-only needs the VM running.
+    .PARAMETER SharedReadOnly
+    Alone: switches read-only for all folders. With -SharedFolder: for the folders given as paths.
     .PARAMETER NoSharedFolder
-    Takes the shared folder away: the VM then sees no folder of this laptop. -SharedFolder adds
-    one again (the VM must be running).
+    Takes all shared folders away: the VM then sees no folder of this laptop. -SharedFolder adds
+    them again (the VM must be running).
     .PARAMETER DesktopSize
     Size of the Remote Desktop: Fit (a window as large as the screen allows), Full (full screen)
     or e.g. 1920x1080. From the next connection on.
     .PARAMETER LanSshPort
     Lets other computers on the local network log in with PuTTY or ssh: <user>@<this laptop>,
     on this laptop port (22 if nothing else uses it), with the Linux password. 0 turns it off.
-    It works only on networks Windows calls Private or Domain.
+    It works only on networks Windows calls Private or Domain (Set-AicLanNetworkPrivate).
+    .PARAMETER LanPorts
+    Ports of the VM that other computers on the local network may open, as http://<this laptop>:4200:
+    4200, 8083, '8080:80' (laptop:VM). They work on this laptop too (localhost:4200), so do not
+    list them in -Ports as well. Only on networks Windows calls Private or Domain. Giving ports
+    switches them on; @() removes them all.
+    .PARAMETER LanPortsOn
+    $false switches the network ports off and keeps the list; $true switches them on again.
     .PARAMETER Password
     New password of the Linux user (sudo, PuTTY, Desktop). The VM must be running.
     .EXAMPLE
     Set-AicVm agent1 -LanSshPort 22
+    .EXAMPLE
+    Set-AicVm agent1 -LanPorts 4200, 8083
+    Other computers at home open http://<this laptop>:4200. Set-AicVm agent1 -LanPortsOn $false
+    closes them again.
     .NOTES
     Processor count and startup memory need the VM off; the rest works while it runs.
     #>
@@ -3186,7 +3639,7 @@ function Set-AicVm {
         [ValidateRange(1, 64)][int]$Cpu,
         [bool]$AutoStart,
         [ValidateSet('Strict', 'Open')][string]$Isolation,
-        [string]$SharedFolder,
+        [object[]]$SharedFolder,
         [bool]$SharedReadOnly,
         [switch]$NoSharedFolder,
         [AllowEmptyCollection()][string[]]$Ports,
@@ -3194,6 +3647,8 @@ function Set-AicVm {
         [bool]$Clipboard,
         [string]$DesktopSize,
         [ValidateRange(0, 65535)][int]$LanSshPort,
+        [AllowEmptyCollection()][string[]]$LanPorts,
+        [bool]$LanPortsOn,
         [Security.SecureString]$Password
     )
     process {
@@ -3232,21 +3687,23 @@ function Set-AicVm {
             $s.Isolation = $Isolation
             Save-AicState $s
         }
+        $vmRunning = $vm.State -eq 'Running'
         if ($NoSharedFolder) {
-            if (Test-AicHasShare $s) { Invoke-AicStep 'Shared folder: none' { Remove-AicVmShare -State $s -Running ($vm.State -eq 'Running') } }
+            if (Test-AicHasShare $s) { Invoke-AicStep 'Shared folders: none' { Set-AicVmShares -State $s -Shares @() -Running $vmRunning } }
         } elseif ($PSBoundParameters.ContainsKey('SharedFolder') -or $PSBoundParameters.ContainsKey('SharedReadOnly')) {
-            $folder = if ($SharedFolder) { Assert-AicSafeFolder $SharedFolder } else { $s.SharedFolder }
-            $ro = if ($PSBoundParameters.ContainsKey('SharedReadOnly')) { $SharedReadOnly } else { [bool]$s.SharedReadOnly }
-            if ($SharedFolder) { foreach ($w in @(Get-AicShareWarnings $folder)) { Write-AicLog "Shared folder: $w" -Level Warn } }
-            if (-not (Test-AicHasShare $s)) {
-                if (-not $folder) { throw "$Name has no shared folder - name one with -SharedFolder." }
-                if ($vm.State -ne 'Running') { throw 'Start the VM to give it a shared folder.' }
-                Invoke-AicStep "Shared folder: $folder$(if ($ro) { ' (read-only)' })" { Add-AicVmShare -State $s -Folder $folder -ReadOnly $ro }
-            } else {
-                # Read-only is also set in the VM's mount; with the VM off that cannot be changed.
-                if ($vm.State -ne 'Running' -and $ro -ne [bool]$s.SharedReadOnly) { throw 'Start the VM to switch read-only on or off.' }
-                Invoke-AicStep "Shared folder: $folder$(if ($ro) { ' (read-only)' })" { Set-AicShareFolder -State $s -Folder $folder -ReadOnly $ro -Running ($vm.State -eq 'Running') }
+            $old = @(Get-AicShares $s)
+            $ro = if ($PSBoundParameters.ContainsKey('SharedReadOnly')) { $SharedReadOnly } else { $null }
+            $items = if ($PSBoundParameters.ContainsKey('SharedFolder')) { @($SharedFolder) } else {
+                if (-not $old.Count) { throw "$Name has no shared folder - name one with -SharedFolder." }
+                @($old | ForEach-Object { @{ Folder = $_.Folder; Name = $_.Name; ShareName = $_.ShareName; ReadOnly = $SharedReadOnly } })
             }
+            $list = @(ConvertTo-AicShareList -Items $items -ReadOnly $ro -VmName $Name -Old $old)
+            foreach ($sh in $list) {
+                if (@($old | Where-Object { $_.Folder -ieq $sh.Folder }).Count) { continue }
+                foreach ($w in @(Get-AicShareWarnings $sh.Folder)) { Write-AicLog "Shared folder $($sh.Folder): $w" -Level Warn }
+            }
+            $what = if ($list.Count) { @($list | ForEach-Object { Format-AicShare $_ }) -join '; ' } else { 'none' }
+            Invoke-AicStep "Shared folders: $what" { Set-AicVmShares -State $s -Shares $list -Running $vmRunning }
         }
         $oldLan = Get-AicLanSshPort $s
         $newLan = if ($PSBoundParameters.ContainsKey('LanSshPort')) { $LanSshPort } else { $oldLan }
@@ -3256,7 +3713,9 @@ function Set-AicVm {
             if ($vm.State -ne 'Running') { throw 'Start the VM to change its password.' }
             Invoke-AicStep "Password of $($s.User)" { Set-AicLinuxPassword -State $s -Plain $plain }
         }
-        if ($PSBoundParameters.ContainsKey('Ports') -or $newLan -ne $oldLan) {
+        $oldNet = (@(Get-AicLanPorts $s) -join ',')
+        $netChange = $PSBoundParameters.ContainsKey('LanPorts') -or $PSBoundParameters.ContainsKey('LanPortsOn')
+        if ($PSBoundParameters.ContainsKey('Ports') -or $newLan -ne $oldLan -or $netChange) {
             $what = @()
             if ($PSBoundParameters.ContainsKey('Ports')) {
                 $list = @(ConvertTo-AicPortList $Ports)
@@ -3267,9 +3726,20 @@ function Set-AicVm {
                 $s | Add-Member -NotePropertyName LanSshPort -NotePropertyValue $newLan -Force
                 $what += "SSH from the network: $(if ($newLan) { "port $newLan" } else { 'off' })"
             }
+            if ($netChange) {
+                if ($PSBoundParameters.ContainsKey('LanPorts')) {
+                    $s | Add-Member -NotePropertyName LanPorts -NotePropertyValue @(ConvertTo-AicPortList $LanPorts) -Force
+                }
+                $off = if ($PSBoundParameters.ContainsKey('LanPortsOn')) { -not $LanPortsOn } else { $false }
+                $s | Add-Member -NotePropertyName LanPortsOff -NotePropertyValue $off -Force
+                if ($LanPortsOn -and $PSBoundParameters.ContainsKey('LanPortsOn') -and -not @(Get-AicLanPortList $s).Count) { throw 'Network ports: none to switch on - give them with -LanPorts.' }
+                $net = @(Get-AicLanPorts $s)
+                $what += "ports to the network: $(if ($net.Count) { $net -join ', ' } elseif (@(Get-AicLanPortList $s).Count) { "off (kept: $(@(Get-AicLanPortList $s) -join ', '))" } else { 'none' })"
+            }
             Invoke-AicStep ($what -join ', ') { Set-AicPortForward -State $s }
             Save-AicState $s
             if ($newLan) { Write-AicLanSshInfo -State $s }
+            if ($netChange -and @(Get-AicLanPorts $s).Count) { Write-AicLanPortsInfo -State $s }
         }
         if ($PSBoundParameters.ContainsKey('DesktopSize')) {
             $size = ConvertTo-AicDesktopSize $DesktopSize
@@ -3510,7 +3980,8 @@ function Remove-AicVm {
     <#
     .SYNOPSIS
     Deletes a Terrarium VM and everything made for it: disk, checkpoints, share account, share,
-    firewall rule, SSH key. The shared folder's files are kept unless -DeleteSharedFolder.
+    firewall rule, SSH key. The shared folders' files are kept. -DeleteSharedFolder deletes the
+    folders Terrarium made itself (in its data\shared); folders you chose are always kept.
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param(
@@ -3544,9 +4015,10 @@ function Remove-AicVm {
         if ($s.Ip) {
             & $try 'Port forwards' { foreach ($e in @(Get-AicPortProxy | Where-Object { $_.ConnectAddress -eq $s.Ip })) { Remove-AicPortProxy -Entry $e } }
         }
-        & $try 'Network SSH firewall rule' {
-            $r = Get-NetFirewallRule -Name (Get-AicLanSshRuleName $s) -ErrorAction SilentlyContinue
-            if ($r) { Write-AicLog "Remove-NetFirewallRule $($r.Name)" -Level Cmd; $r | Remove-NetFirewallRule }
+        & $try 'Network SSH and network ports firewall rules' {
+            foreach ($r in @(Get-NetFirewallRule -Name (Get-AicLanSshRuleName $s), (Get-AicLanPortsRuleName $s) -ErrorAction SilentlyContinue)) {
+                Write-AicLog "Remove-NetFirewallRule $($r.Name)" -Level Cmd; $r | Remove-NetFirewallRule
+            }
         }
         & $try 'SSH key and saved sessions' {
             if ($s.Ip) { Remove-AicKnownHost -State $s }
@@ -3567,12 +4039,16 @@ function Remove-AicVm {
                 Write-AicLog "deleted $dir" -Level Debug
             }
         }
-        if (-not (Test-AicHasShare $s)) { }
-        elseif ($DeleteSharedFolder) {
-            & $try "Shared folder $($s.SharedFolder)" {
-                if (Test-Path -LiteralPath $s.SharedFolder) { Remove-Item -LiteralPath $s.SharedFolder -Recurse -Force }
-            }
-        } else { Write-AicLog "Shared folder kept: $($s.SharedFolder)" -Level Info }
+        $ownRoots = @(Get-AicLocations | ForEach-Object { (Join-Path (Get-AicLocationRoot $_) "data\$($script:AicDataDirs.Shared)").TrimEnd('\') + '\' })
+        foreach ($sh in @(Get-AicShares $s)) {
+            $own = @($ownRoots | Where-Object { $sh.Folder -like "$_*" }).Count -gt 0
+            if ($DeleteSharedFolder -and $own) {
+                & $try "Shared folder $($sh.Folder)" {
+                    if (Test-Path -LiteralPath $sh.Folder) { Remove-Item -LiteralPath $sh.Folder -Recurse -Force }
+                }
+            } elseif ($DeleteSharedFolder) { Write-AicLog "Shared folder kept: $($sh.Folder) (not made by Terrarium)" -Level Info }
+            else { Write-AicLog "Shared folder kept: $($sh.Folder)" -Level Info }
+        }
         [void](Update-AicSshConfig)
 
         if ($script:AicRemoveProblems) {
@@ -3644,7 +4120,7 @@ function Move-AicVm {
         [void](Update-AicSshConfig)
         $where = if ($To -eq 'Home') { 'your user folder' } else { 'the program folder' }
         Write-AicLog "$Name is now stored in $where ($newDir)." -Level Ok
-        if (Test-AicHasShare $s) { Write-AicLog "Shared folder unchanged: $($s.SharedFolder)" -Level Info }
+        foreach ($sh in @(Get-AicShares $s)) { Write-AicLog "Shared folder unchanged: $($sh.Folder)" -Level Info }
     }
 }
 
@@ -3665,7 +4141,7 @@ function Uninstall-AiCage {
     Write-AicLog "Terrarium removed. Logs stay in $(Get-AicPath Logs)." -Level Ok
 }
 
-Export-ModuleMember -Function @('Test-AicHost', 'Enable-AicHyperV', 'New-AicVm', 'Remove-AicVm', 'Get-AicVm', 'Set-AicVm', 'Start-AicVm', 'Stop-AicVm', 'Connect-AicVm', 'Move-AicVm', 'Get-AicSetting', 'Set-AicSetting', 'Get-AicPuttyExe', 'Test-AicVm', 'Get-AicConfig', 'Get-AicLogPath', 'Remove-AicHostNetwork', 'Uninstall-AiCage', 'Protect-AicNetwork', 'Remove-AicLeftovers', 'Install-AicTool', 'Restart-AicVm', 'Debug-AicVm', 'ConvertTo-AicPortList', 'Get-AicShareWarnings', 'ConvertTo-AicDesktopSize', 'Get-AicDesktopPixels', 'Get-AicLanSshInfo', 'Get-AicLanSshDefaultPort', 'Register-AicLogSink', 'Unregister-AicLogSink', 'Show-AiCage')
+Export-ModuleMember -Function @('Test-AicHost', 'Enable-AicHyperV', 'New-AicVm', 'Remove-AicVm', 'Get-AicVm', 'Set-AicVm', 'Start-AicVm', 'Stop-AicVm', 'Connect-AicVm', 'Move-AicVm', 'Get-AicSetting', 'Set-AicSetting', 'Get-AicPuttyExe', 'Test-AicVm', 'Get-AicConfig', 'Get-AicLogPath', 'Remove-AicHostNetwork', 'Uninstall-AiCage', 'Protect-AicNetwork', 'Remove-AicLeftovers', 'Install-AicTool', 'Restart-AicVm', 'Debug-AicVm', 'ConvertTo-AicPortList', 'Get-AicShareWarnings', 'ConvertTo-AicMountName', 'Get-AicLatestVersion', 'ConvertFrom-AicVersionText', 'ConvertTo-AicDesktopSize', 'Get-AicDesktopPixels', 'Get-AicLanSshInfo', 'Get-AicLanSshDefaultPort', 'Get-AicLanPortsInfo', 'Test-AicLanPorts', 'Get-AicLanAddress', 'Set-AicLanNetworkPrivate', 'Register-AicLogSink', 'Unregister-AicLogSink', 'Show-AiCage')
 }
 $AicModuleText = $AicModuleBlock.ToString()
 $AicLoader = 'New-Module -Name AiCage -ArgumentList $AicToolRoot -ScriptBlock ([scriptblock]::Create($AicModuleText)) | Import-Module -Force'
@@ -3673,6 +4149,8 @@ $AicLoader = 'New-Module -Name AiCage -ArgumentList $AicToolRoot -ScriptBlock ([
 if ($Console) {
     . ([scriptblock]::Create($AicLoader))
     Show-AiCage
+    $u = Get-AicLatestVersion -TimeoutSec 5
+    if ($u -and $u.Newer) { Write-Host "`nTerrarium $($u.Latest) is available (you have $($u.Current)): $($u.DownloadUrl)" -ForegroundColor Yellow }
     return
 }
 
@@ -3805,7 +4283,7 @@ $mainXaml = @'
             </ContextMenu>
           </Button.ContextMenu>
         </Button>
-        <Button x:Name="BtnFolder" Content="Shared folder" ToolTip="Open the VM's shared folder in Explorer"/>
+        <Button x:Name="BtnFolder" Content="Shared folders" ToolTip="Open the VM's shared folders in Explorer"/>
         <Button x:Name="BtnScreen" Content="Screen" ToolTip="Show the VM's screen (Hyper-V console)"/>
         <Button x:Name="BtnTest" Content="Test and secure" ToolTip="Check what the VM can reach; repair or quarantine it if something is open"/>
         <Button x:Name="BtnDiagnose" Content="Diagnose" ToolTip="Find out why the VM does not answer - or why it did not, before its last restart"/>
@@ -3832,7 +4310,7 @@ $mainXaml = @'
             <GridViewColumn Header="CPUs" Width="50" DisplayMemberBinding="{Binding Cpu}"/>
             <GridViewColumn Header="Starts with Windows" Width="130" DisplayMemberBinding="{Binding AutoStart}"/>
             <GridViewColumn Header="Network" Width="75" DisplayMemberBinding="{Binding Isolation}"/>
-            <GridViewColumn Header="Ports (localhost)" Width="110" DisplayMemberBinding="{Binding Ports}"/>
+            <GridViewColumn Header="Ports" Width="130" DisplayMemberBinding="{Binding Ports}"/>
             <GridViewColumn Header="Risks" Width="190">
               <GridViewColumn.CellTemplate>
                 <DataTemplate>
@@ -3840,7 +4318,7 @@ $mainXaml = @'
                 </DataTemplate>
               </GridViewColumn.CellTemplate>
             </GridViewColumn>
-            <GridViewColumn Header="Shared folder" Width="260" DisplayMemberBinding="{Binding SharedFolder}"/>
+            <GridViewColumn Header="Shared folders" Width="260" DisplayMemberBinding="{Binding SharedFolder}"/>
             <GridViewColumn Header="Stored in" Width="200" DisplayMemberBinding="{Binding StoredIn}"/>
           </GridView>
         </ListView.View>
@@ -3935,21 +4413,18 @@ $newXaml = @'
             <TextBlock Style="{StaticResource Hint}" Text="Lowercase letters, digits and dashes, up to 16 characters."/>
           </StackPanel>
 
-          <TextBlock Grid.Row="2" Style="{StaticResource Label}" Text="Shared folder"/>
+          <TextBlock Grid.Row="2" Style="{StaticResource Label}" Text="Shared folders" VerticalAlignment="Top"/>
           <StackPanel Grid.Row="2" Grid.Column="1">
-            <CheckBox x:Name="ShareBox" IsChecked="True" Margin="0,0,0,6"><TextBlock Text="Share a folder of this laptop with the VM" TextWrapping="Wrap"/></CheckBox>
+            <CheckBox x:Name="ShareBox" IsChecked="True" Margin="0,0,0,6"><TextBlock Text="Share folders of this laptop with the VM" TextWrapping="Wrap"/></CheckBox>
             <StackPanel IsEnabled="{Binding IsChecked, ElementName=ShareBox}">
-              <DockPanel>
-                <Button x:Name="BtnBrowse" DockPanel.Dock="Right" Content="Browse..." Margin="6,0,0,0"/>
-                <TextBox x:Name="FolderBox"/>
-              </DockPanel>
-              <CheckBox x:Name="ReadOnlyBox" Content="The VM may only read this folder" Margin="0,6,0,0"/>
-              <TextBlock Style="{StaticResource Hint}" Text="The only folder of this laptop the VM can see (as ~/shared). Put nothing there the AI must not read."/>
+              <StackPanel x:Name="ShareRows"/>
+              <Button x:Name="BtnAddShare" Content="Add another folder..." HorizontalAlignment="Left"/>
+              <TextBlock Style="{StaticResource Hint}" Text="The only folders of this laptop the VM can see: the first as ~/shared, the others under the name you choose. Read-only: the VM may only read that folder. Put nothing there the AI must not read."/>
               <TextBlock x:Name="FolderWarn" Style="{StaticResource Risk}" Foreground="#C62828" Visibility="Collapsed"/>
               <TextBlock Style="{StaticResource Risk}" Text="Risk: what the AI writes here can run on Windows when you open or use it - scripts, shortcuts, git hooks, VS Code tasks. Treat it like a download from the internet. Read-only is safer."/>
             </StackPanel>
             <TextBlock x:Name="NoShareHint" Style="{StaticResource Hint}" Visibility="Collapsed"
-                       Text="No shared folder: the VM sees no file of this laptop and cannot reach its file sharing at all. Settings can add one later."/>
+                       Text="No shared folder: the VM sees no file of this laptop and cannot reach its file sharing at all. Settings can add folders later."/>
           </StackPanel>
 
           <TextBlock Grid.Row="4" Style="{StaticResource Label}" Text="Linux user"/>
@@ -3991,10 +4466,10 @@ $newXaml = @'
                        Text="Risk: the AI can then reach your router, printers, NAS, smart devices and other computers - and the office network when you are there."/>
           </StackPanel>
 
-          <TextBlock Grid.Row="16" Style="{StaticResource Label}" Text="Ports to this laptop" VerticalAlignment="Top" Margin="0,4,10,0"/>
+          <TextBlock Grid.Row="16" Style="{StaticResource Label}" Text="Ports" VerticalAlignment="Top" Margin="0,4,10,0"/>
           <StackPanel Grid.Row="16" Grid.Column="1">
             <TextBox x:Name="PortsBox"/>
-            <TextBlock Style="{StaticResource Hint}" Text="Optional, e.g. 8080, 5432, 3000:80 (laptop:VM). Apps on this laptop then reach the VM's services (e.g. Docker containers) as localhost:8080; the local network does not. TCP only."/>
+            <TextBlock Style="{StaticResource Hint}" Text="Optional, e.g. 8080, 5432, 3000:80 (laptop:VM). Apps on this laptop then reach the VM's services (e.g. Docker containers) as localhost:8080; the local network does not. TCP only. For other computers on your network too: Settings - Ports - Also my network, once the VM is made."/>
             <TextBlock Style="{StaticResource Risk}" Text="Risk: browsers treat all of localhost as one site - a page from the VM on localhost gets the cookies of your other local apps. To just look at a page, open http://&lt;VM address&gt;:&lt;port&gt; instead."/>
           </StackPanel>
         </Grid>
@@ -4139,27 +4614,42 @@ $settingsXaml = @'
             <TextBlock Style="{StaticResource Risk}" Visibility="{Binding IsChecked, ElementName=OpenBox, Converter={StaticResource B2V}}"
                        Text="Risk: the AI can then reach your router, printers, NAS, smart devices and other computers - and the office network when you are there."/>
           </StackPanel>
-          <TextBlock Grid.Row="8" Style="{StaticResource Label}" Text="Shared folder" VerticalAlignment="Top" Margin="0,4,10,0"/>
+          <TextBlock Grid.Row="8" Style="{StaticResource Label}" Text="Shared folders" VerticalAlignment="Top" Margin="0,4,10,0"/>
           <StackPanel Grid.Row="8" Grid.Column="1">
-            <CheckBox x:Name="ShareBox" Margin="0,4,0,6"><TextBlock Text="Share a folder of this laptop with the VM" TextWrapping="Wrap"/></CheckBox>
+            <CheckBox x:Name="ShareBox" Margin="0,4,0,6"><TextBlock Text="Share folders of this laptop with the VM" TextWrapping="Wrap"/></CheckBox>
             <StackPanel IsEnabled="{Binding IsChecked, ElementName=ShareBox}">
-              <DockPanel>
-                <Button x:Name="BtnBrowse" DockPanel.Dock="Right" Content="Browse..." Margin="6,0,0,0"/>
-                <TextBox x:Name="FolderBox" Padding="4,3"/>
-              </DockPanel>
-              <CheckBox x:Name="ReadOnlyBox" Content="The VM may only read this folder" Margin="0,6,0,0"/>
-              <TextBlock x:Name="FolderHint" Style="{StaticResource Hint}" Text="The files stay where they are; the VM just sees the new folder as ~/shared."/>
+              <StackPanel x:Name="ShareRows"/>
+              <Button x:Name="BtnAddShare" Content="Add another folder..." HorizontalAlignment="Left"/>
+              <TextBlock x:Name="FolderHint" Style="{StaticResource Hint}" Text="Files stay where they are: choosing another folder only changes what the VM sees under that name. Remove takes a folder away from the VM, not from the laptop."/>
               <TextBlock x:Name="FolderWarn" Style="{StaticResource Risk}" Foreground="#C62828" Visibility="Collapsed"/>
               <TextBlock Style="{StaticResource Risk}" Text="Risk: what the AI writes here can run on Windows when you open or use it - scripts, shortcuts, git hooks, VS Code tasks. Read-only is safer."/>
             </StackPanel>
             <TextBlock x:Name="NoShareHint" Style="{StaticResource Hint}" Visibility="Collapsed"
                        Text="No shared folder: the VM sees no file of this laptop and cannot reach its file sharing at all. Adding one needs the VM running."/>
           </StackPanel>
-          <TextBlock Grid.Row="10" Style="{StaticResource Label}" Text="Ports to this laptop" VerticalAlignment="Top" Margin="0,4,10,0"/>
+          <TextBlock Grid.Row="10" Style="{StaticResource Label}" Text="Ports" VerticalAlignment="Top" Margin="0,4,10,0"/>
           <StackPanel Grid.Row="10" Grid.Column="1">
-            <TextBox x:Name="PortsBox" Padding="4,3"/>
-            <TextBlock Style="{StaticResource Hint}" Text="e.g. 8080, 5432, 3000:80 (laptop:VM). Apps on this laptop reach them as localhost:8080; the local network does not. Empty: none."/>
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/><RowDefinition Height="6"/>
+                <RowDefinition Height="Auto"/>
+              </Grid.RowDefinitions>
+              <TextBlock Grid.Row="0" Text="Only this laptop" VerticalAlignment="Center" Margin="20,0,10,0"/>
+              <TextBox Grid.Row="0" Grid.Column="1" x:Name="PortsBox" Padding="4,3"/>
+              <CheckBox Grid.Row="2" x:Name="NetPortsBox" Content="Also my network" VerticalAlignment="Center" Margin="0,0,10,0"
+                        ToolTip="Other computers on your network open these ports as http://&lt;laptop name&gt;:&lt;port&gt;. Untick to close them; the list is kept."/>
+              <TextBox Grid.Row="2" Grid.Column="1" x:Name="NetPortsText" Padding="4,3"/>
+            </Grid>
+            <TextBlock Style="{StaticResource Hint}" Text="e.g. 8080, 5432, 3000:80 (laptop:VM). Only this laptop: apps here reach them as localhost:8080. Also my network: other computers too, and localhost works as well - so list a port in one box only. Empty: none."/>
+            <TextBlock x:Name="NetPortsHint" Style="{StaticResource Hint}" Visibility="Collapsed"/>
+            <TextBlock x:Name="NetWarn" Style="{StaticResource Risk}" Foreground="#C62828" Visibility="Collapsed"/>
+            <Button x:Name="NetPrivateBtn" HorizontalAlignment="Left" Margin="0,4,0,0" Visibility="Collapsed"/>
             <TextBlock Style="{StaticResource Risk}" Text="Risk: a page from the VM on localhost gets the cookies of your other local apps. To just look at a page, open http://&lt;VM address&gt;:&lt;port&gt; instead."/>
+            <TextBlock x:Name="NetPortsRisk" Style="{StaticResource Risk}" Foreground="#C62828" Visibility="Collapsed" Text="Risk: anyone on your network can open the network ports, and the AI controls what answers there - e.g. a page that asks for a password. Only on networks Windows calls Private or Domain; the VM still cannot open connections into your network."/>
           </StackPanel>
         </Grid>
         <Expander Header="Advanced" Margin="0,14,0,0">
@@ -4169,7 +4659,6 @@ $settingsXaml = @'
               <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
             <Grid.RowDefinitions>
-              <RowDefinition Height="Auto"/><RowDefinition Height="10"/>
               <RowDefinition Height="Auto"/><RowDefinition Height="10"/>
               <RowDefinition Height="Auto"/><RowDefinition Height="10"/>
               <RowDefinition Height="Auto"/>
@@ -4210,6 +4699,8 @@ $settingsXaml = @'
                   <TextBox x:Name="LanPortBox" Width="60" Padding="4,3"/>
                 </StackPanel>
                 <TextBlock x:Name="LanHint" Style="{StaticResource Hint}"/>
+                <TextBlock x:Name="LanNetWarn" Style="{StaticResource Risk}" Foreground="#C62828" Visibility="Collapsed"/>
+                <Button x:Name="LanPrivateBtn" HorizontalAlignment="Left" Margin="0,4,0,0" Visibility="Collapsed"/>
                 <TextBlock Style="{StaticResource Risk}" Foreground="#C62828" Text="Risk: anyone on your network can try the Linux password (the default 'ai' is easy to guess - change it in the VM with passwd). The AI is root in the VM and controls what answers on that port, e.g. a fake login. Only on networks Windows calls Private or Domain; the VM still cannot open connections into your network."/>
               </StackPanel>
               <TextBlock x:Name="LanOffHint" Style="{StaticResource Hint}" Text="Off: only this laptop reaches the VM."/>
@@ -4360,12 +4851,49 @@ function Complete-Op {
     Update-VmList
 }
 
+# ---- Newer version: version.txt on GitHub, read in its own runspace (the worker may be busy) ----
+$script:UpdateCheck = $null
+
+function Start-UpdateCheck {
+    $cfg = Get-AicConfig
+    if (-not $cfg.CheckForUpdates) { return }
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript({
+        param($u)
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 15
+        if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }
+    }).AddArgument($cfg.UpdateUrl)
+    $script:UpdateCheck = @{ Ps = $ps; Handle = $ps.BeginInvoke() }
+}
+
+function Complete-UpdateCheck {
+    $c = $script:UpdateCheck; $script:UpdateCheck = $null
+    $text = $null
+    try { $text = @($c.Ps.EndInvoke($c.Handle)) -join "`n" } catch { }
+    $c.Ps.Dispose()
+    $info = $null
+    try { $info = ConvertFrom-AicVersionText $text } catch { }
+    if (-not $info -or -not $info.Newer) { return }
+    Add-LogLine 'Warn' "Terrarium $($info.Latest) is available (you have $($info.Current)): $($info.DownloadUrl)"
+    $ui.VersionText.Inlines.Clear()
+    $ui.VersionText.Inlines.Add((New-Object Windows.Documents.Run "version $script:Version  -  "))
+    $link = New-Object Windows.Documents.Hyperlink
+    $link.Inlines.Add((New-Object Windows.Documents.Run "version $($info.Latest) is available - download"))
+    $link.NavigateUri = [Uri]$info.DownloadUrl
+    $link.FontWeight = 'SemiBold'
+    $link.ToolTip = $info.DownloadUrl
+    $link.Add_Click({ Start-Process $this.NavigateUri.AbsoluteUri })
+    $ui.VersionText.Inlines.Add($link)
+}
+
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(150)
 $timer.Add_Tick({
     $item = $null
     $n = 0
     while ($n -lt 400 -and $script:Queue.TryDequeue([ref]$item)) { Add-LogLine $item[0] $item[1]; $n++ }
+    if ($script:UpdateCheck -and $script:UpdateCheck.Handle.IsCompleted) { Complete-UpdateCheck }
     if ($script:Op) {
         $t = (Get-Date) - $script:Op.Started
         $ui.BusyText.Text = '{0}...  {1}:{2:00}' -f $script:Op.Title, [math]::Floor($t.TotalMinutes), $t.Seconds
@@ -4397,8 +4925,8 @@ function Update-VmList {
     if ($script:HostOk) {
         try { $vms = @(Get-AicVm) } catch { }
     }
-    $sig = ($vms | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}|{10}|{11}|{12}|{13}|{14}' -f $_.Name, $_.State, $_.Status, $_.MemoryMB, $_.MemoryMinMB, $_.MemoryMaxMB, $_.Cpu, $_.AutoStart, $_.Isolation, $_.SharedFolder, $_.SharedReadOnly,
-        (Get-VmHealth $_), ($_.Ports -join ','), ($_.Tools -join ','), "$($_.Sound)$($_.Clipboard)$($_.DesktopSize)$($_.LanSshPort)" }) -join ';'
+    $sig = ($vms | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}|{10}|{11}|{12}|{13}|{14}' -f $_.Name, $_.State, $_.Status, $_.MemoryMB, $_.MemoryMinMB, $_.MemoryMaxMB, $_.Cpu, $_.AutoStart, $_.Isolation, (Get-ShareSignature $_.Shares), $_.SharedReadOnly,
+        (Get-VmHealth $_), ($_.Ports -join ','), ($_.Tools -join ','), "$($_.Sound)$($_.Clipboard)$($_.DesktopSize)$($_.LanSshPort)$($_.LanPorts -join ',')$($_.LanPortList -join ',')" }) -join ';'
     if ($sig -eq $script:VmSignature) { Update-Buttons; return }
     $script:VmSignature = $sig
     $selected = Get-SelectedVm
@@ -4412,8 +4940,9 @@ function Update-VmList {
         $item = [pscustomobject]@{
             Name = $v.Name; State = $v.State; Health = $health; HealthBrush = $brush; Ip = $v.Ip
             Memory = "$mem  ($($v.MemoryMinMB)-$($v.MemoryMaxMB))"; Cpu = $v.Cpu
-            AutoStart = $(if ($v.AutoStart) { 'yes' } else { 'no' }); Isolation = $v.Isolation; SharedFolder = $(if ($v.SharedFolder) { $v.SharedFolder } else { '(none)' })
-            Ports = (@($v.Ports | ForEach-Object { $h, $g = $_.Split(':'); if ($h -eq $g) { $h } else { "$h>$g" } }) -join ', ')
+            AutoStart = $(if ($v.AutoStart) { 'yes' } else { 'no' }); Isolation = $v.Isolation; SharedFolder = $(if (@($v.Shares).Count) { @($v.Shares | ForEach-Object { $_.Folder }) -join '; ' } else { '(none)' })
+            Ports = ((@($v.Ports | ForEach-Object { $h, $g = $_.Split(':'); if ($h -eq $g) { $h } else { "$h>$g" } }) +
+                @($v.LanPorts | Where-Object { $_ } | ForEach-Object { $h, $g = $_.Split(':'); if ($h -eq $g) { "$h net" } else { "$h>$g net" } })) -join ', ')
             StoredIn = $(if ($v.Location -eq 'Program') { "program folder" } else { "user folder" }); Risks = (Get-VmRisks $v); Raw = $v
         }
         $script:VmItems.Add($item)
@@ -4435,7 +4964,7 @@ function Update-Buttons {
     $ui.BtnTerminal.IsEnabled = $running
     $ui.BtnDesktop.IsEnabled = $running -and @($v.Raw.Tools) -contains 'Desktop'
     $ui.DesktopChoice.IsEnabled = -not $busy -and $v -and @($v.Raw.Tools) -contains 'Desktop'
-    $ui.BtnFolder.IsEnabled = $v -and [bool]$v.Raw.SharedFolder
+    $ui.BtnFolder.IsEnabled = $v -and [bool]@($v.Raw.Shares).Count
     $ui.BtnScreen.IsEnabled = $v -and -not $off
     $ui.BtnTest.IsEnabled = -not $busy -and $running
     $ui.BtnDiagnose.IsEnabled = -not $busy -and $v -and -not $off
@@ -4533,14 +5062,152 @@ function Confirm-LanSsh([string]$Name, [int]$Port) {
     return [System.Windows.MessageBox]::Show($msg, 'Terrarium - SSH from the network', 'YesNo', 'Warning') -eq 'Yes'
 }
 
+function Confirm-LanPorts([string]$Name, [string[]]$Ports) {
+    # Opens ports of the VM to the other computers of the network: ask once more.
+    $msg = "Let other computers on your network open port $($Ports -join ', ') of '$Name'?`n`nAnyone on the network this laptop is on - at home, in the office - can then open http://$($env:COMPUTERNAME.ToLower()):$($Ports[0]). What answers there is up to the VM, and the AI in it is root: it could show a fake login page, for instance.`n`nWindows opens the ports only on networks it calls Private or Domain, not on Public ones (cafe, hotel). The VM still cannot reach your network on its own. Untick 'Also my network' (Settings - Ports) when you no longer need them."
+    return [System.Windows.MessageBox]::Show($msg, 'Terrarium - ports to the network', 'YesNo', 'Warning') -eq 'Yes'
+}
+
+function Update-NetPortsPanel($k) {
+    # The list stays visible while switched off, greyed, so it can be switched on again.
+    $on = [bool]$k.NetPortsBox.IsChecked
+    $k.NetPortsText.Opacity = if ($on) { 1.0 } else { 0.6 }
+    $v = if ($on) { 'Visible' } else { 'Collapsed' }
+    $k.NetPortsRisk.Visibility = $v
+    $k.NetPortsHint.Visibility = $v
+}
+
+function Update-LanNetWarning($k) {
+    # The Public-network warning and its button, next to whatever is open to the network.
+    $bad = [bool]$k['LanNetBad']
+    $v = if ($bad -and $k.LanBox.IsChecked) { 'Visible' } else { 'Collapsed' }
+    $k.LanNetWarn.Visibility = $v; $k.LanPrivateBtn.Visibility = $v
+    $v = if ($bad -and $k.NetPortsBox.IsChecked) { 'Visible' } else { 'Collapsed' }
+    $k.NetWarn.Visibility = $v; $k.NetPrivateBtn.Visibility = $v
+}
+
+function Confirm-LanPrivate($Nets) {
+    # Private changes how Windows treats the whole network, not only Terrarium's port: ask first.
+    $labels = @($Nets | ForEach-Object { $_.Label }) -join ', '
+    $where = @($Nets | ForEach-Object { $_.InterfaceAlias }) -join ', '
+    $msg = "Make $labels Private?`n`nWindows calls this network Public, so it lets no other computer in - also not with SSH from the network.`n`nPrivate is for your own network: at home or in your office. Windows then also uses its home settings there, e.g. other computers may see this laptop in their network list.`n`nIn a cafe, hotel, airport or other public network choose No.`n`nYou can switch it back in Windows Settings - Network & internet - $where - Network profile type."
+    return [System.Windows.MessageBox]::Show($msg, 'Terrarium - your network', 'YesNo', 'Question') -eq 'Yes'
+}
+
+# ---- Shared folder rows, in the New VM and the Settings dialogs ----------------------------
+# One row per folder: path, name in the VM, read-only. Handlers find their row in the control's
+# Tag and the dialog in $script:Dlg (no closures, see Show-NewVmDialog).
+
+$script:ShareRowXaml = @'
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="4" Padding="8,6" Margin="0,0,0,6">
+  <StackPanel>
+    <DockPanel>
+      <Button x:Name="RowRemove" DockPanel.Dock="Right" Content="Remove" Padding="10,3" Margin="6,0,0,0" ToolTip="The VM no longer sees this folder; its files stay on the laptop"/>
+      <Button x:Name="RowBrowse" DockPanel.Dock="Right" Content="Browse..." Padding="10,3" Margin="6,0,0,0"/>
+      <TextBox x:Name="RowFolder" Padding="4,3"/>
+    </DockPanel>
+    <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+      <TextBlock Text="In the VM:  ~/" VerticalAlignment="Center"/>
+      <TextBox x:Name="RowName" Width="150" Padding="4,3"/>
+      <CheckBox x:Name="RowReadOnly" Content="Read-only" VerticalAlignment="Center" Margin="16,0,0,0"/>
+    </StackPanel>
+  </StackPanel>
+</Border>
+'@
+
+function Get-ShareRowDefaultName($K, $Row) {
+    # The first folder is ~/shared; the others are named after the folder, unique in the dialog.
+    if ($K.Rows.IndexOf($Row) -eq 0) { return 'shared' }
+    $f = $Row.RowFolder.Text.Trim()
+    $base = 'folder'
+    if ($f) { try { $base = ConvertTo-AicMountName $f } catch { } }
+    $taken = @($K.Rows | Where-Object { $_ -ne $Row } | ForEach-Object { $_.RowName.Text.Trim() })
+    $n = $base; $i = 2
+    while ($taken -contains $n) { $n = "$base-$i"; $i++ }
+    return $n
+}
+
+function Add-ShareRow {
+    param($K, [string]$Folder, [string]$MountName, [bool]$ReadOnly, [string]$ShareName)
+    $root = [Windows.Markup.XamlReader]::Parse($script:ShareRowXaml)
+    $row = @{ Root = $root; ShareName = $ShareName; OldFolder = $(if ($ShareName) { $Folder } else { $null }); NameTouched = [bool]$MountName; FolderTouched = $false }
+    foreach ($n in 'RowFolder', 'RowName', 'RowReadOnly', 'RowBrowse', 'RowRemove') { $row[$n] = $root.FindName($n); $row[$n].Tag = $row }
+    [void]$K.Rows.Add($row)
+    [void]$K.ShareRows.Children.Add($root)
+    $row.RowFolder.Text = $Folder
+    $row.RowName.Text = if ($MountName) { $MountName } else { Get-ShareRowDefaultName $K $row }
+    $row.RowReadOnly.IsChecked = $ReadOnly
+    $row.RowFolder.Add_PreviewKeyDown({ $this.Tag.FolderTouched = $true })
+    $row.RowName.Add_PreviewKeyDown({ $this.Tag.NameTouched = $true })
+    $row.RowFolder.Add_LostFocus({
+        $r = $this.Tag; $k = $script:Dlg
+        if (-not $r.NameTouched) { $r.RowName.Text = Get-ShareRowDefaultName $k $r }
+        [void](Update-FolderWarning $k)
+    })
+    $row.RowBrowse.Add_Click({
+        $r = $this.Tag; $k = $script:Dlg
+        $f = New-Object System.Windows.Forms.FolderBrowserDialog
+        $f.Description = 'Folder the VM may see'
+        if (Test-Path -LiteralPath $r.RowFolder.Text) { $f.SelectedPath = $r.RowFolder.Text }
+        if ($f.ShowDialog() -eq 'OK') {
+            $r.RowFolder.Text = $f.SelectedPath; $r.FolderTouched = $true
+            if (-not $r.NameTouched) { $r.RowName.Text = Get-ShareRowDefaultName $k $r }
+            [void](Update-FolderWarning $k)
+        }
+    })
+    $row.RowRemove.Add_Click({
+        $r = $this.Tag; $k = $script:Dlg
+        [void]$k.ShareRows.Children.Remove($r.Root)
+        $k.Rows.Remove($r)
+        if (-not $k.Rows.Count) { $k.ShareBox.IsChecked = $false }
+        [void](Update-FolderWarning $k)
+    })
+    return $row
+}
+
+function Get-ShareRowItems($K) {
+    # The rows as Set-AicVm / New-AicVm take them, or the first problem as a string.
+    $items = @()
+    foreach ($r in $K.Rows) {
+        $f = $r.RowFolder.Text.Trim(); $n = $r.RowName.Text.Trim()
+        if (-not $f) { return 'Shared folders: every row needs a folder (or Remove it).' }
+        if ($n -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$') { return "Shared folders: '$n' as a name in the VM - letters, digits, dots, dashes and underscores, up to 32, starting with a letter or digit." }
+        if (@($items | Where-Object { $_.Name -eq $n }).Count) { return "Shared folders: two folders cannot both be ~/$n in the VM." }
+        if (@($items | Where-Object { $_.Folder.TrimEnd('\') -ieq $f.TrimEnd('\') }).Count) { return "Shared folders: $f is listed twice." }
+        $it = @{ Folder = $f; Name = $n; ReadOnly = [bool]$r.RowReadOnly.IsChecked }
+        if ($r.ShareName) { $it.ShareName = $r.ShareName }
+        $items += $it
+    }
+    if (-not $items.Count) { return 'Add a shared folder (or untick sharing).' }
+    return , $items
+}
+
+function Get-ShareSignature($Items) { return (@($Items | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.Folder, $_.Name, [bool]$_.ReadOnly, $(if ($_.ShareName) { $_.ShareName } else { '' }) }) -join ';') }
+
 function Update-FolderWarning($K) {
-    # Red flags of the folder in the dialog (Terrarium inside, cloud sync, secrets), shown in red.
-    $w = @()
-    if ($K.ShareBox.IsChecked -and $K.FolderBox.Text.Trim()) { try { $w = @(Get-AicShareWarnings $K.FolderBox.Text.Trim()) } catch { } }
-    $K.FolderWarn.Text = ($w | ForEach-Object { "Warning: this folder - $_" }) -join "`n"
-    $K.FolderWarn.Visibility = if ($w.Count) { 'Visible' } else { 'Collapsed' }
+    # Red flags of the folders in the dialog (Terrarium inside, cloud sync, secrets), shown in red.
+    # Returns @{ <folder> = <warnings> } for the folders with any.
+    $all = [ordered]@{}
+    if ($K.ShareBox.IsChecked) {
+        foreach ($r in $K.Rows) {
+            $f = $r.RowFolder.Text.Trim()
+            if (-not $f -or $all.Contains($f)) { continue }
+            $w = @(); try { $w = @(Get-AicShareWarnings $f) } catch { }
+            if ($w.Count) { $all[$f] = $w }
+        }
+    }
+    $K.FolderWarn.Text = (@($all.Keys | ForEach-Object { $f = $_; $all[$f] | ForEach-Object { "Warning: $f - $_" } }) -join "`n")
+    $K.FolderWarn.Visibility = if ($all.Count) { 'Visible' } else { 'Collapsed' }
     $K.NoShareHint.Visibility = if ($K.ShareBox.IsChecked) { 'Collapsed' } else { 'Visible' }
-    return $w
+    return $all
+}
+
+function Confirm-ShareFolders($K, [string[]]$Folders) {
+    # Asks once per folder (of $Folders) that has warnings.
+    $warn = Update-FolderWarning $K
+    foreach ($f in $Folders) { if ($warn.Contains($f) -and -not (Confirm-ShareFolder $f @($warn[$f]))) { return $false } }
+    return $true
 }
 
 function Confirm-ShareFolder([string]$Folder, [string[]]$Warnings) {
@@ -4557,7 +5224,8 @@ function Get-VmRisks($Vm) {
     if ($Vm.Sound) { $r += 'sound' }
     if ($Vm.Clipboard) { $r += 'clipboard' }
     if ($Vm.LanSshPort) { $r += "SSH from network ($($Vm.LanSshPort))" }
-    if ($Vm.SharedFolder -and -not $Vm.SharedReadOnly) { $r += 'writable share' }
+    if (@($Vm.LanPorts).Count) { $r += "network ports ($(@($Vm.LanPorts | ForEach-Object { $_.Split(':')[0] }) -join ', '))" }
+    if (@($Vm.Shares | Where-Object { -not $_.ReadOnly }).Count) { $r += 'writable share' }
     return $r -join ', '
 }
 
@@ -4567,8 +5235,8 @@ function Show-NewVmDialog {
     $d = New-Window $newXaml
     $d.Owner = $win
     Set-DialogFit $d
-    $c = @{ Window = $d; Result = $null; FolderTouched = $false }
-    foreach ($n in 'NameBox', 'BtnBrowse', 'FolderBox', 'ReadOnlyBox', 'UserBox', 'PassBox', 'MinMemBox', 'MaxMemBox', 'CpuBox',
+    $c = @{ Window = $d; Result = $null; Rows = (New-Object System.Collections.ArrayList) }
+    foreach ($n in 'NameBox', 'ShareRows', 'BtnAddShare', 'UserBox', 'PassBox', 'MinMemBox', 'MaxMemBox', 'CpuBox',
         'DiskBox', 'AutoBox', 'StrictBox', 'OpenBox', 'PortsBox', 'LocHomeBox', 'LocProgramBox', 'ToolDocker', 'ToolClaudeCode', 'ToolCodex', 'ToolDesktop', 'SoundBox', 'ClipBox', 'PkgBox', 'BtnScript', 'ScriptBox', 'TzBox', 'KbBox', 'ErrorText', 'BtnOk', 'BtnCancel',
         'ShareBox', 'FolderWarn', 'NoShareHint') {
         $c[$n] = $d.FindName($n)
@@ -4582,12 +5250,14 @@ function Show-NewVmDialog {
     if ($script:ProgramRoot -ieq $script:HomeRoot) { $c.LocProgramBox.Visibility = 'Collapsed' }
     $c.SharedRoot = Join-Path $script:HomeRoot 'data\shared'
     $c.NameBox.Text = "agent$i"
-    $c.FolderBox.Text = Join-Path $c.SharedRoot $c.NameBox.Text
+    # The first folder follows the VM's name and place until it is changed by hand.
+    $c.FirstRow = Add-ShareRow $c (Join-Path $c.SharedRoot $c.NameBox.Text) 'shared' $false ''
+    $c.FirstRow.NameTouched = $false
     $onLoc = {
         $k = $script:Dlg
         $root = if ($k.LocProgramBox.IsChecked) { $script:ProgramRoot } else { $script:HomeRoot }
         $k.SharedRoot = Join-Path $root 'data\shared'
-        if (-not $k.FolderTouched) { $k.FolderBox.Text = Join-Path $k.SharedRoot $k.NameBox.Text.Trim().ToLower() }
+        if ($k.Rows.Contains($k.FirstRow) -and -not $k.FirstRow.FolderTouched) { $k.FirstRow.RowFolder.Text = Join-Path $k.SharedRoot $k.NameBox.Text.Trim().ToLower() }
     }
     $c.LocHomeBox.Add_Checked($onLoc)
     $c.LocProgramBox.Add_Checked($onLoc)
@@ -4602,18 +5272,14 @@ function Show-NewVmDialog {
 
     $c.NameBox.Add_TextChanged({
         $k = $script:Dlg
-        if (-not $k.FolderTouched) { $k.FolderBox.Text = Join-Path $k.SharedRoot $k.NameBox.Text.Trim().ToLower() }
+        if ($k.Rows.Contains($k.FirstRow) -and -not $k.FirstRow.FolderTouched) { $k.FirstRow.RowFolder.Text = Join-Path $k.SharedRoot $k.NameBox.Text.Trim().ToLower() }
     })
-    $c.FolderBox.Add_PreviewKeyDown({ $script:Dlg.FolderTouched = $true })
-    $c.BtnBrowse.Add_Click({
+    $c.BtnAddShare.Add_Click({ $k = $script:Dlg; $k.ShareBox.IsChecked = $true; $r = Add-ShareRow $k '' '' $false ''; [void]$r.RowFolder.Focus() })
+    $c.ShareBox.Add_Click({
         $k = $script:Dlg
-        $f = New-Object System.Windows.Forms.FolderBrowserDialog
-        $f.Description = 'Folder the VM may see as ~/shared'
-        if (Test-Path -LiteralPath $k.FolderBox.Text) { $f.SelectedPath = $k.FolderBox.Text }
-        if ($f.ShowDialog() -eq 'OK') { $k.FolderBox.Text = $f.SelectedPath; $k.FolderTouched = $true; [void](Update-FolderWarning $k) }
+        if ($k.ShareBox.IsChecked -and -not $k.Rows.Count) { $k.FirstRow = Add-ShareRow $k (Join-Path $k.SharedRoot $k.NameBox.Text.Trim().ToLower()) 'shared' $false ''; $k.FirstRow.NameTouched = $false }
+        [void](Update-FolderWarning $k)
     })
-    $c.FolderBox.Add_LostFocus({ [void](Update-FolderWarning $script:Dlg) })
-    $c.ShareBox.Add_Click({ [void](Update-FolderWarning $script:Dlg) })
     $c.BtnScript.Add_Click({
         $f = New-Object System.Windows.Forms.OpenFileDialog
         $f.Filter = 'Shell scripts (*.sh)|*.sh|All files (*.*)|*.*'
@@ -4635,8 +5301,8 @@ function Show-NewVmDialog {
         $disk = Get-IntOrNull $k.DiskBox.Text
         if (-not $disk -or $disk -lt 4) { $errs += 'Disk: a number of GB, at least 4.' }
         $share = [bool]$k.ShareBox.IsChecked
-        $folder = $k.FolderBox.Text.Trim()
-        if ($share -and -not $folder) { $errs += 'Choose a shared folder (or untick sharing).' }
+        $shareItems = @()
+        if ($share) { $si = Get-ShareRowItems $k; if ($si -is [string]) { $errs += $si } else { $shareItems = $si } }
         $scriptPath = $k.ScriptBox.Text.Trim()
         if ($scriptPath -and -not (Test-Path -LiteralPath $scriptPath)) { $errs += 'Setup script: file not found.' }
         $ports = @()
@@ -4658,14 +5324,14 @@ function Show-NewVmDialog {
         $tl = @($script:ToolNames | Where-Object { $k["Tool$_"].IsChecked })
         if ($tl.Count) { $p.Tools = $tl }
         if ($ports.Count) { $p.Ports = $ports }
-        if ($share) { $p.SharedFolder = $folder; $p.SharedReadOnly = [bool]$k.ReadOnlyBox.IsChecked } else { $p.NoSharedFolder = $true }
+        if ($share) { $p.SharedFolder = $shareItems } else { $p.NoSharedFolder = $true }
         if ($k.ToolDesktop.IsChecked -and $k.SoundBox.IsChecked) { $p.Sound = $true }
         if ($k.ToolDesktop.IsChecked -and $k.ClipBox.IsChecked) { $p.Clipboard = $true }
         if ($scriptPath) { $p.SetupScriptPath = $scriptPath }
         if ($k.TzBox.Text.Trim()) { $p.TimeZone = $k.TzBox.Text.Trim() }
         if ($k.KbBox.Text.Trim()) { $p.Keyboard = $k.KbBox.Text.Trim() }
         if ($p.Isolation -eq 'Open' -and -not (Confirm-OpenNetwork $name)) { return }
-        if ($share -and -not (Confirm-ShareFolder $folder @(Update-FolderWarning $k))) { return }
+        if ($share -and -not (Confirm-ShareFolders $k @($shareItems | ForEach-Object { $_.Folder }))) { return }
         $k.Result = $p
         $k.Window.DialogResult = $true
     })
@@ -4707,9 +5373,10 @@ function Show-SettingsDialog($Raw) {
     $d.Owner = $win
     Set-DialogFit $d
     $c = @{ Window = $d; Result = $null; Raw = $Raw }
-    foreach ($n in 'TitleText', 'MinMemBox', 'MaxMemBox', 'CpuBox', 'CpuHint', 'AutoBox', 'StrictBox', 'OpenBox', 'FolderBox', 'BtnBrowse', 'ReadOnlyBox',
+    foreach ($n in 'TitleText', 'MinMemBox', 'MaxMemBox', 'CpuBox', 'CpuHint', 'AutoBox', 'StrictBox', 'OpenBox', 'ShareRows', 'BtnAddShare',
         'FolderHint', 'PortsBox', 'ToolDocker', 'ToolClaudeCode', 'ToolCodex', 'ToolDesktop', 'SoundBox', 'ClipBox', 'ToolHint', 'LocHomeBox', 'LocProgramBox', 'ErrorText', 'BtnOk', 'BtnCancel',
-        'ShareBox', 'FolderWarn', 'NoShareHint', 'DesktopSizeBox', 'DesktopSizeHint', 'LanBox', 'LanPanel', 'LanPortBox', 'LanHint', 'LanOffHint') { $c[$n] = $d.FindName($n) }
+        'ShareBox', 'FolderWarn', 'NoShareHint', 'DesktopSizeBox', 'DesktopSizeHint', 'LanBox', 'LanPanel', 'LanPortBox', 'LanHint', 'LanOffHint', 'LanNetWarn', 'LanPrivateBtn',
+        'NetPortsBox', 'NetPortsText', 'NetPortsHint', 'NetPortsRisk', 'NetWarn', 'NetPrivateBtn') { $c[$n] = $d.FindName($n) }
     $script:Dlg = $c
     $c.TitleText.Text = "Settings of $($Raw.Name)"
     Set-Combo $c.MinMemBox @(512, 1024, 2048, 4096) $Raw.MemoryMinMB
@@ -4718,26 +5385,26 @@ function Show-SettingsDialog($Raw) {
     if ($Raw.State -ne 'Off') { $c.CpuBox.IsEnabled = $false; $c.CpuHint.Visibility = 'Visible' }
     $c.AutoBox.IsChecked = [bool]$Raw.AutoStart
     if ($Raw.Isolation -eq 'Open') { $c.OpenBox.IsChecked = $true } else { $c.StrictBox.IsChecked = $true }
-    $c.HasShare = [bool]$Raw.SharedFolder
+    $c.Rows = New-Object System.Collections.ArrayList
+    $c.OldShares = @($Raw.Shares | Where-Object { $_ })
+    $c.HasShare = [bool]$c.OldShares.Count
     $c.ShareBox.IsChecked = $c.HasShare
-    $c.FolderBox.Text = if ($c.HasShare) { $Raw.SharedFolder } else { Join-Path (Join-Path $script:HomeRoot 'data\shared') $Raw.Name }
-    $c.ReadOnlyBox.IsChecked = [bool]$Raw.SharedReadOnly
+    foreach ($sh in $c.OldShares) { [void](Add-ShareRow $c $sh.Folder $sh.Name ([bool]$sh.ReadOnly) $sh.ShareName) }
+    if (-not $c.HasShare) { [void](Add-ShareRow $c (Join-Path (Join-Path $script:HomeRoot 'data\shared') $Raw.Name) 'shared' $false '') }
+    $c.BtnAddShare.Add_Click({ $k = $script:Dlg; $k.ShareBox.IsChecked = $true; $r = Add-ShareRow $k '' '' $false ''; [void]$r.RowFolder.Focus() })
+    $c.ShareBox.Add_Click({
+        $k = $script:Dlg
+        if ($k.ShareBox.IsChecked -and -not $k.Rows.Count) { [void](Add-ShareRow $k (Join-Path (Join-Path $script:HomeRoot 'data\shared') $k.Raw.Name) 'shared' $false '') }
+        [void](Update-FolderWarning $k)
+    })
     if ($Raw.State -ne 'Running') {
-        $c.ReadOnlyBox.IsEnabled = $false
-        # Adding a folder sets up the mount inside the VM, over SSH.
+        # With the VM off only the laptop side can change: other paths, or folders taken away.
+        foreach ($r in $c.Rows) { if ($r.ShareName) { $r.RowName.IsEnabled = $false; $r.RowReadOnly.IsEnabled = $false } }
+        $c.BtnAddShare.IsEnabled = $false
         if (-not $c.HasShare) { $c.ShareBox.IsEnabled = $false }
+        $c.FolderHint.Text += ' Start the VM to add folders, rename them in the VM or switch read-only.'
     }
     if (-not $c.HasShare) { $c.NoShareHint.Visibility = 'Visible' }
-    $c.FolderBox.Add_LostFocus({ [void](Update-FolderWarning $script:Dlg) })
-    $c.ShareBox.Add_Click({ [void](Update-FolderWarning $script:Dlg) })
-    $c.BtnBrowse.Add_Click({
-        $k = $script:Dlg
-        $f = New-Object System.Windows.Forms.FolderBrowserDialog
-        $f.Description = 'Folder the VM may see as ~/shared'
-        if (Test-Path -LiteralPath $k.FolderBox.Text) { $f.SelectedPath = $k.FolderBox.Text }
-        if ($f.ShowDialog() -eq 'OK') { $k.FolderBox.Text = $f.SelectedPath; [void](Update-FolderWarning $k) }
-    })
-    if ($Raw.State -ne 'Running') { $c.FolderHint.Text += ' Start the VM to switch read-only on or off.' }
     $c.LocHomeBox.Content = New-WrapText "Your user folder:  $script:HomeRoot"
     $c.LocProgramBox.Content = New-WrapText "Program folder:  $script:ProgramRoot"
     if ($Raw.Location -eq 'Program') { $c.LocProgramBox.IsChecked = $true } else { $c.LocHomeBox.IsChecked = $true }
@@ -4772,7 +5439,7 @@ function Show-SettingsDialog($Raw) {
             if ($info.Addresses.Count) { $t += "  (or $(@($info.Addresses | ForEach-Object { "$_" }) -join ', '))" }
             $t += ', with the Linux password.'
             if ($info.HostKeys.Count) { $t += " The first time, PuTTY shows the VM's key; it must be: $(@($info.HostKeys) -join '  or  ')" }
-            if (-not $info.Addresses.Count) { $t += ' No network of this laptop is Private or Domain in Windows, so nobody gets in now.' }
+            if (-not $info.Addresses.Count -and -not $info.PublicNetworks.Count) { $t += ' No network of this laptop is Private or Domain in Windows, so nobody gets in now.' }
             $c.LanHint.Text = $t
         } catch { $c.LanHint.Text = "Laptop port $($Raw.LanSshPort)." }
     } else {
@@ -4780,7 +5447,51 @@ function Show-SettingsDialog($Raw) {
         try { $c.LanPortBox.Text = "$(Get-AicLanSshDefaultPort -Name $Raw.Name)" } catch { }
         $c.LanHint.Text = "Then from another computer: putty $(if ($c.LanPortBox.Text -ne '22') { "-P $($c.LanPortBox.Text) " })$($Raw.User)@$($env:COMPUTERNAME.ToLower()) - with the Linux password. Only on networks Windows calls Private or Domain."
     }
-    $c.LanBox.Add_Click({ $k = $script:Dlg; $k.LanOffHint.Visibility = if ($k.LanBox.IsChecked) { 'Collapsed' } else { 'Visible' } })
+    $c.LanBox.Add_Click({ $k = $script:Dlg; $k.LanOffHint.Visibility = if ($k.LanBox.IsChecked) { 'Collapsed' } else { 'Visible' }; Update-LanNetWarning $k })
+
+    # Ports - Also my network: the list stays in the box while switched off.
+    $c.NetWasOn = @($Raw.LanPorts).Count -gt 0
+    $c.NetOldList = @($Raw.LanPortList | Where-Object { $_ })
+    $c.NetPortsBox.IsChecked = $c.NetWasOn
+    $c.NetPortsText.Text = @($c.NetOldList | ForEach-Object { $h, $g = $_.Split(':'); if ($h -eq $g) { $h } else { $_ } }) -join ', '
+    $c.NetPortsHint.Text = "Other computers then open http://$($env:COMPUTERNAME.ToLower()):<port>. The app in the VM must listen on 0.0.0.0, not 127.0.0.1; Test checks every port. Untick to close them; the list is kept."
+    if ($c.NetWasOn) {
+        try {
+            $ni = Get-AicLanPortsInfo -Name $Raw.Name
+            $t = "Open now from other computers: $($ni.Urls -join ', ')"
+            if ($ni.IpUrls.Count) { $t += "  (or $($ni.IpUrls -join ', '))" }
+            $c.NetPortsHint.Text = "$t. The app in the VM must listen on 0.0.0.0, not 127.0.0.1; Test checks every port. Untick to close them; the list is kept."
+        } catch { }
+    }
+    $c.NetPortsBox.Add_Click({ $k = $script:Dlg; Update-NetPortsPanel $k; Update-LanNetWarning $k })
+    # Typing ports in the box switches it on (unticking afterwards still keeps the list).
+    $c.NetPortsText.Add_TextChanged({ $k = $script:Dlg; if ($k['NetReady'] -and -not $k.NetPortsBox.IsChecked -and $k.NetPortsText.Text.Trim()) { $k.NetPortsBox.IsChecked = $true; Update-NetPortsPanel $k; Update-LanNetWarning $k } })
+    $c.NetReady = $true
+    Update-NetPortsPanel $c
+
+    # A network that Windows calls Public lets nobody in: say so in red and offer to make it Private
+    # (done with the other changes, on Apply). Shown while SSH or ports to the network are ticked.
+    $c.LanPrivate = @()
+    $c.LanNets = $null
+    try { $c.LanNets = Get-AicLanAddress } catch { }
+    if ($c.LanNets -and -not $c.LanNets.Addresses.Count -and $c.LanNets.PublicNetworks.Count) {
+        $labels = @($c.LanNets.PublicNetworks | ForEach-Object { $_.Label }) -join ', '
+        $warn = "Other computers cannot connect now: Windows calls your network $labels Public, and Terrarium opens ports to the network only on Private networks. If it is your own network (home, office), make it Private."
+        $c.LanNetBad = $true
+        $btn = if ($c.LanNets.PublicNetworks.Count -eq 1) { "Make $labels Private..." } else { 'Make these networks Private...' }
+        # The same warning and button next to SSH from the network and next to the network ports.
+        foreach ($pair in @(@('LanNetWarn', 'LanPrivateBtn'), @('NetWarn', 'NetPrivateBtn'))) {
+            $c[$pair[0]].Text = $warn
+            $c[$pair[1]].Content = $btn
+            $c[$pair[1]].Add_Click({
+                $k = $script:Dlg
+                if (-not (Confirm-LanPrivate $k.LanNets.PublicNetworks)) { return }
+                $k.LanPrivate = @($k.LanNets.PublicNetworks | ForEach-Object { $_.InterfaceAlias })
+                foreach ($b in $k.LanPrivateBtn, $k.NetPrivateBtn) { $b.IsEnabled = $false; $b.Content = 'Made Private when you click Apply' }
+            })
+        }
+    }
+    Update-LanNetWarning $c
 
     $c.BtnOk.Add_Click({
         $k = $script:Dlg; $r = $k.Raw
@@ -4800,16 +5511,16 @@ function Show-SettingsDialog($Raw) {
             if ($iso -eq 'Open' -and -not (Confirm-OpenNetwork $r.Name)) { return }
             $p.Isolation = $iso
         }
-        $folder = $k.FolderBox.Text.Trim()
         if (-not $k.ShareBox.IsChecked) {
             if ($k.HasShare) { $p.NoSharedFolder = $true }
         } else {
-            if (-not $folder) { $k.ErrorText.Text = 'Choose a shared folder (or untick sharing).'; $k.ErrorText.Visibility = 'Visible'; return }
-            if (-not $k.HasShare -or $folder -ne $r.SharedFolder) {
-                if (-not (Confirm-ShareFolder $folder @(Update-FolderWarning $k))) { return }
-                $p.SharedFolder = $folder
+            $items = Get-ShareRowItems $k
+            if ($items -is [string]) { $k.ErrorText.Text = $items; $k.ErrorText.Visibility = 'Visible'; return }
+            if ((Get-ShareSignature $items) -ne (Get-ShareSignature $k.OldShares)) {
+                $newFolders = @($items | Where-Object { $f = $_.Folder; -not @($k.OldShares | Where-Object { $_.Folder -ieq $f }).Count } | ForEach-Object { $_.Folder })
+                if (-not (Confirm-ShareFolders $k $newFolders)) { return }
+                $p.SharedFolder = $items
             }
-            if (-not $k.HasShare -or [bool]$k.ReadOnlyBox.IsChecked -ne [bool]$r.SharedReadOnly) { $p.SharedReadOnly = [bool]$k.ReadOnlyBox.IsChecked }
         }
         if (($ports -join ',') -ne (@($r.Ports) -join ',')) { $p.Ports = $ports }
         $sound = [bool]($k.ToolDesktop.IsChecked -and $k.SoundBox.IsChecked)
@@ -4830,10 +5541,38 @@ function Show-SettingsDialog($Raw) {
             $lanPort = Get-IntOrNull $k.LanPortBox.Text
             if (-not $lanPort -or $lanPort -lt 1 -or $lanPort -gt 65535) { $k.ErrorText.Text = 'SSH from the network: the laptop port is a number from 1 to 65535.'; $k.ErrorText.Visibility = 'Visible'; return }
         }
+        $netList = $null
+        try { $netList = @(ConvertTo-AicPortList $k.NetPortsText.Text) } catch { $k.ErrorText.Text = "Ports, also my network: $($_.Exception.Message)"; $k.ErrorText.Visibility = 'Visible'; return }
+        $netOn = [bool]$k.NetPortsBox.IsChecked
+        if ($netOn -and -not $netList.Count) { $k.ErrorText.Text = "Ports: type the ports for 'Also my network', e.g. 4200, 8083 - or untick it."; $k.ErrorText.Visibility = 'Visible'; return }
+        $both = @($netList | ForEach-Object { $_.Split(':')[0] } | Where-Object { $netOn -and @($ports | ForEach-Object { $_.Split(':')[0] }) -contains $_ })
+        if ($both.Count) {
+            # The same laptop port cannot listen twice; the network forward serves localhost as well.
+            $q = "Port $($both -join ', ') is in 'Only this laptop' and in 'Also my network'.`n`nA network port works on this laptop too (localhost:$($both[0])). Take it out of 'Only this laptop'?"
+            if ([System.Windows.MessageBox]::Show($q, 'Terrarium - ports', 'YesNo', 'Question') -ne 'Yes') { return }
+            $ports = @($ports | Where-Object { $both -notcontains $_.Split(':')[0] })
+            $k.PortsBox.Text = @($ports) -join ', '
+            if (($ports -join ',') -ne (@($r.Ports) -join ',')) { $p.Ports = $ports } else { $p.Remove('Ports') }
+        }
+        if ($lanPort -and $netOn -and @($netList | ForEach-Object { $_.Split(':')[0] }) -contains "$lanPort") {
+            $k.ErrorText.Text = "Laptop port $lanPort is the network SSH port (Advanced) and in 'Also my network': choose another one."; $k.ErrorText.Visibility = 'Visible'; return
+        }
+        if (($netList -join ',') -ne (@($k.NetOldList) -join ',')) { $p.LanPorts = $netList }
+        if ($netOn -ne $k.NetWasOn -or $p.ContainsKey('LanPorts')) { $p.LanPortsOn = $netOn }
+        if ($p.ContainsKey('LanPorts') -and -not $netList.Count) { $p.Remove('LanPortsOn') }
+        $netNew = $netOn -and (-not $k.NetWasOn -or @($netList | Where-Object { @($k.NetOldList) -notcontains $_ }).Count)
+        if ($netNew -and -not (Confirm-LanPorts $r.Name @($netList | ForEach-Object { $_.Split(':')[0] }))) { return }
         if ($lanPort -ne [int]$r.LanSshPort) {
             if ($lanPort -and -not $k.LanWasOn -and -not (Confirm-LanSsh $r.Name $lanPort)) { return }
             $p.LanSshPort = $lanPort
         }
+        # Turned on while Windows lets nobody in: ask now rather than leave a warning in the log.
+        $turnedOn = ($lanPort -and -not $k.LanWasOn) -or ($netOn -and -not $k.NetWasOn)
+        if ($turnedOn -and -not $k.LanPrivate.Count -and $k.LanNets -and
+            -not $k.LanNets.Addresses.Count -and $k.LanNets.PublicNetworks.Count) {
+            if (Confirm-LanPrivate $k.LanNets.PublicNetworks) { $k.LanPrivate = @($k.LanNets.PublicNetworks | ForEach-Object { $_.InterfaceAlias }) }
+        }
+        if (($lanPort -or $netOn) -and $k.LanPrivate.Count) { $p.LanPrivate = $k.LanPrivate }
         $k.Result = $p
         $k.Window.DialogResult = $true
     })
@@ -4851,10 +5590,15 @@ $ui.BtnSettings.Add_Click({
 param($p)
 $to = $p.Location
 $install = $p.Install
-$p.Remove('Location'); $p.Remove('Install')
+$lanPrivate = $p.LanPrivate
+$p.Remove('Location'); $p.Remove('Install'); $p.Remove('LanPrivate')
+# First, so that the SSH info printed by Set-AicVm already sees the Private network.
+$netErr = $null
+if ($lanPrivate) { try { Set-AicLanNetworkPrivate -InterfaceAlias $lanPrivate -Confirm:$false } catch { $netErr = $_ } }
 if ($p.Count -gt 1) { Set-AicVm @p -Confirm:$false | Out-Null }
 if ($install) { Install-AicTool -Name $p.Name -Tool $install }
 if ($to) { Move-AicVm -Name $p.Name -To $to }
+if ($netErr) { throw $netErr }
 '@
 })
 
@@ -4965,7 +5709,7 @@ foreach ($it in $ui.DesktopChoice.ContextMenu.Items) {
 $ui.BtnRemove.Add_Click({
     $v = Get-SelectedVm; if (-not $v) { return }
     $msg = "Delete the VM '$($v.Name)'?`n`nIts disk, checkpoints and settings are deleted and cannot be restored."
-    if ($v.Raw.SharedFolder) { $msg += "`nThe files in the shared folder are kept:`n$($v.Raw.SharedFolder)" }
+    if (@($v.Raw.Shares).Count) { $msg += "`nThe files in the shared folders are kept:`n$(@($v.Raw.Shares | ForEach-Object { $_.Folder }) -join "`n")" }
     if ([System.Windows.MessageBox]::Show($msg, 'Remove VM', 'YesNo', 'Warning') -ne 'Yes') { return }
     Start-Op -Title "Removing $($v.Name)" -Arg $v.Name -Script 'param($n) Remove-AicVm -Name $n -Force'
 })
@@ -5000,8 +5744,10 @@ $ui.BtnTerminal.Add_Click({
 
 $ui.BtnFolder.Add_Click({
     $v = Get-SelectedVm; if (-not $v) { return }
-    if (Test-Path -LiteralPath $v.SharedFolder) { Start-Process explorer.exe -ArgumentList "`"$($v.SharedFolder)`"" }
-    else { Add-LogLine 'Warn' "Shared folder not found: $($v.SharedFolder)" }
+    foreach ($sh in @($v.Raw.Shares)) {
+        if (Test-Path -LiteralPath $sh.Folder) { Start-Process explorer.exe -ArgumentList "`"$($sh.Folder)`"" }
+        else { Add-LogLine 'Warn' "Shared folder not found: $($sh.Folder)" }
+    }
 })
 
 $ui.BtnScreen.Add_Click({
@@ -5039,7 +5785,7 @@ $win.Add_Closing({
 try {
     Add-LogLine 'Info' "Terrarium $script:Version - tool folder $script:Root"
     Update-VmList
-    $win.Add_ContentRendered({ Start-HostCheck })
+    $win.Add_ContentRendered({ Start-HostCheck; try { Start-UpdateCheck } catch { } })
     $timer.Start()
     [void]$win.ShowDialog()
 } catch {

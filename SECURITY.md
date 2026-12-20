@@ -84,7 +84,9 @@ Layer by layer:
 4. **Windows Firewall.** Two block rules (block always wins over allow) close every TCP port
    except 445, and all UDP, to the VM subnet. A per-VM allow rule opens TCP 445 from that VM's
    address to the laptop's VM-switch address only.
-5. **One share per VM, one account per share - or none.** Without a shared folder, a VM gets no
+5. **One account per VM, one SMB share per shared folder - or none.** A VM may have several
+   folders; each is its own share (`AICage-<name>`, `AICage-<name>.2`, ...), all for the same
+   account. Without a shared folder, a VM gets no
    share and no account, and a block rule for TCP 445 from its address - so not even Windows' own
    *File and Printer Sharing* rules can open the port to it. With one, each VM
    gets its own local Windows account
@@ -126,21 +128,22 @@ an attacker. **Info** - worth knowing, no action needed.
 | 4 | [Open network](#open-network) | off | **High** | The AI reaches your LAN: router, NAS, printers, other PCs |
 | 5 | [Ports to this laptop](#ports-to-this-laptop) | none | **Medium** | `localhost` pages from the VM share cookies with your local apps |
 | 6 | [SSH from the network](#ssh-from-the-network) | off | **Medium** | Anyone on your network can try the VM's password; the AI controls what answers |
-| 7 | [Copy and paste](#copy-and-paste) | off | **Medium** | *with clipboard*, or terminal escape codes, cross the wall |
-| 8 | [Windows' SMB server is reachable](#smb-server) | with a shared folder | **Medium** | Root in the VM can talk to the laptop's file-sharing service |
-| 9 | [Full-tunnel VPNs and public services](#full-tunnel-vpns-and-public-services) | always | **Medium** | What the laptop reaches through the internet, the VM reaches too |
-| 10 | [Desktop (Remote Desktop)](#desktop) | off | **Low** | The VM talks to Windows' Remote Desktop program and can draw fake dialogs |
-| 11 | [Desktop sound](#desktop-sound) | off | **Low** | One more data stream into Remote Desktop's audio code |
-| 12 | [Password and SSH](#password-and-ssh) | `ai` / `ai` | **Low** | Any program on the laptop can log in to the VM |
-| 13 | [Laptop details](#laptop-details) | hidden | **Info** | Laptop name, domain and Windows build are no longer passed to the VM |
-| 14 | [Hyper-V escape](#hyper-v-escape) | always | **Low** | A hypervisor bug would break the wall |
-| 15 | [Downloads during setup](#downloads-during-setup) | always | **Low** | Image and tools are trusted over HTTPS |
-| 16 | [Firewall depends on Windows](#firewall-depends-on-windows) | always | **Low** | A company policy can switch local firewall rules off |
-| 17 | [Start with Windows](#start-with-windows) | on | **Info** | An agent keeps working while you are not looking |
-| 18 | [Test and secure trusts the VM](#test-and-secure-trusts-the-vm) | - | **Info** | It finds mistakes, not a VM that lies |
+| 7 | [Ports to the network](#ports-to-the-network) | off | **Medium** | Anyone on your network can open those ports; the AI controls what answers |
+| 8 | [Copy and paste](#copy-and-paste) | off | **Medium** | *with clipboard*, or terminal escape codes, cross the wall |
+| 9 | [Windows' SMB server is reachable](#smb-server) | with a shared folder | **Medium** | Root in the VM can talk to the laptop's file-sharing service |
+| 10 | [Full-tunnel VPNs and public services](#full-tunnel-vpns-and-public-services) | always | **Medium** | What the laptop reaches through the internet, the VM reaches too |
+| 11 | [Desktop (Remote Desktop)](#desktop) | off | **Low** | The VM talks to Windows' Remote Desktop program and can draw fake dialogs |
+| 12 | [Desktop sound](#desktop-sound) | off | **Low** | One more data stream into Remote Desktop's audio code |
+| 13 | [Password and SSH](#password-and-ssh) | `ai` / `ai` | **Low** | Any program on the laptop can log in to the VM |
+| 14 | [Laptop details](#laptop-details) | hidden | **Info** | Laptop name, domain and Windows build are no longer passed to the VM |
+| 15 | [Hyper-V escape](#hyper-v-escape) | always | **Low** | A hypervisor bug would break the wall |
+| 16 | [Downloads during setup](#downloads-during-setup) | always | **Low** | Image and tools are trusted over HTTPS |
+| 17 | [Firewall depends on Windows](#firewall-depends-on-windows) | always | **Low** | A company policy can switch local firewall rules off |
+| 18 | [Start with Windows](#start-with-windows) | on | **Info** | An agent keeps working while you are not looking |
+| 19 | [Test and secure trusts the VM](#test-and-secure-trusts-the-vm) | - | **Info** | It finds mistakes, not a VM that lies |
 
 The **Risks** column in Terrarium's window lists, per VM, the options from this table it has on
-(open network, localhost ports, sound, clipboard, writable share). The New VM and Settings
+(open network, localhost ports, SSH from network, network ports, sound, clipboard, writable share). The New VM and Settings
 dialogs show the risk of an option next to it, in amber; choosing *Open* network, or a shared
 folder with red flags, asks for confirmation.
 
@@ -282,6 +285,34 @@ What it adds:
 
 Turn it off when you do not need it. *Remove* deletes the forward and the rule with the VM.
 
+### Ports to the network
+
+**Medium**, when you turn it on (Settings - *Ports* - *Also my network*, per VM; or
+`Set-AicVm -LanPorts`). It works like [SSH from the network](#ssh-from-the-network), for the ports
+you list (a web app, an API): Windows' port proxy listens on them on every address of the laptop
+(`0.0.0.0` and `::`), and one firewall rule (*Terrarium - ports from the local network to ...*,
+`AICage-LanPorts-<vm>`) lets them in only from the laptop's own subnets and only on networks
+Windows calls *Private* or *Domain*. The VM still cannot open connections into your network, and
+it sees every connection as coming from the laptop.
+
+What it adds:
+
+- **Everyone on the network can open the ports.** Family, guests on the Wi-Fi, a compromised
+  device. Most dev servers have no login; whatever the app shows or lets people do, they can.
+  Give the app a password if it holds anything private.
+- **The AI controls what answers.** As root in the VM it can serve anything on those ports - a
+  page that looks like your router's or a bank's login, a download, content that attacks the
+  browser. People on your network trust "the laptop's address"; tell them what it is.
+- **The same port is `localhost` on the laptop too**, with the cookie caveats of
+  [Ports to this laptop](#ports-to-this-laptop). Terrarium refuses the same port in both boxes.
+- **Where the laptop goes, the ports go** - on any network Windows calls *Private*. Untick *Also my network*
+  when you are done; Terrarium keeps the list, so ticking it again is one click.
+
+Terrarium checks each port when you turn it on and in *Test and secure*: the firewall rule,
+Windows listening, the app in the VM answering (and not only on `127.0.0.1` inside the VM), and
+web dev servers that refuse other host names ("Invalid Host header"). *Remove* deletes the
+forwards and the rule with the VM.
+
 ### Copy and paste
 
 **Medium**, when you turn it on.
@@ -389,6 +420,10 @@ repository; Claude Code from `claude.ai/install.sh`; Codex from the latest GitHu
 HTTPS without a separate checksum. A compromise of these sources would affect the **VM**, which
 is what the cage is for - it does not touch Windows.
 
+The update check at start reads one line, `version.txt`, from `raw.githubusercontent.com` and only
+compares it with its own version: a newer one shows a link, nothing is downloaded or run. GitHub
+sees the request (your address); `"CheckForUpdates": false` in `config.json` turns it off.
+
 ### Firewall depends on Windows
 
 **Low.** Terrarium's firewall rules work when Windows Firewall is on and honours local rules.
@@ -416,7 +451,8 @@ Before you start an agent:
 - [ ] Network is **Strict**.
 - [ ] Only the ports you need; open pages at `http://<VM address>:<port>` when you just look.
 - [ ] API keys / tokens in the VM are separate, limited and revocable.
-- [ ] Sound off, clipboard off, SSH from the network off, unless you need them now.
+- [ ] Sound off, clipboard off, SSH from the network and ports to the network off, unless you
+      need them now.
 - [ ] Windows is up to date.
 
 While and after it works:

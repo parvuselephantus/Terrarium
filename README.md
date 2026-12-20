@@ -1,7 +1,7 @@
 # Terrarium - the AI cage
 
 Isolated Linux (Debian 13) virtual machines for AI agents on Windows. The AI gets full admin
-rights inside its VM, the internet and - if you want - one shared folder. It can't see the rest
+rights inside its VM, the internet and - if you want - shared folders. It can't see the rest
 of your files, your home, office or cowork network, or other VMs.
 
 <p align="center">
@@ -18,11 +18,17 @@ double-click `Terrarium.cmd`. The [Start](#start) section below explains every s
 https://github.com/user-attachments/assets/cb3d2f92-6332-47be-be5d-978e01c5d82f
 
 *The 5-minute introduction: installing, creating a VM, everyday use and what keeps it safe.
-Full quality: [terrarium-intro.mp4](https://github.com/parvuselephantus/Terrarium/releases/download/v1.0.0/terrarium-intro.mp4)
-([1.0.0 release](https://github.com/parvuselephantus/Terrarium/releases/tag/v1.0.0)).*
+Full quality: [terrarium-intro.mp4](https://github.com/parvuselephantus/Terrarium/releases/download/v1.3.0/terrarium-intro.mp4)
+([1.3.0 release](https://github.com/parvuselephantus/Terrarium/releases/tag/v1.3.0)).*
 
-Version 1.1.0 - new: the [desktop size](#desktop) can be chosen, and [other computers on your
-network can log in](#ssh-from-other-computers) to a VM with PuTTY (off by default).
+Version 1.3.0 - new: [ports for your home network](#also-my-network): other computers at home open
+a web app in the VM as `http://<laptop>:4200` (off by default; Terrarium sets it up, checks it and
+switches it off again: *Settings* - *Ports* - *Also my network*).
+1.2.0 added [several shared folders](#several-shared-folders) per VM, each with its own
+name in the VM and its own read-only switch. Terrarium tells you when a [newer version](#updates)
+is out, and offers to fix a home network that Windows calls *Public* when you use
+[SSH from other computers](#ssh-from-other-computers).
+1.1.0 added the [desktop size](#desktop) and SSH from other computers on your network (off by default).
 
 ## Safety at a glance
 
@@ -36,7 +42,8 @@ safe what you *do* with the AI's files on Windows, or protect secrets you give t
 | What you share | your choice | **High** | Terrarium warns (in red, and asks again) when the folder contains Terrarium itself, is synced to the cloud, is a whole Documents/Desktop/Downloads, or holds keys and `.env` files. |
 | Network *Open* | off | **High** | The AI reaches your router, NAS, printers, other PCs, the office network. Terrarium asks before switching. |
 | SSH from the network | off | **Medium** | Anyone on your home or office network can try the VM's password. Only on networks Windows calls *Private*. Change the default password `ai` (`passwd` in the VM). |
-| Ports to this laptop | none | **Medium** | `localhost` pages from the VM share cookies with your other local apps. To just look, open `http://<VM address>:<port>`. |
+| Ports - Also my network | off | **Medium** | Anyone on your home or office network can open those ports, and the AI controls what answers. Only on networks Windows calls *Private*. |
+| Ports - Only this laptop | none | **Medium** | `localhost` pages from the VM share cookies with your other local apps. To just look, open `http://<VM address>:<port>`. |
 | Desktop *with clipboard* | off | **Medium** | Both ways: the VM can read what you copy (often passwords). |
 | Desktop | off | **Low** | The VM can draw a fake Windows dialog - never type your Windows password there. |
 | Desktop *with sound* | off | **Low** | One more data stream from the VM into Windows' Remote Desktop program. |
@@ -64,8 +71,8 @@ checklist.
 3. Double-click **Terrarium.cmd** and allow Administrator rights.
 4. The top of the window checks your laptop. If it shows **Fix problems**, click it (for example
    to turn on Hyper-V; Windows then needs a restart).
-5. Click **+ New VM**, pick a name and a shared folder (or untick *Share a folder* for a VM that
-   sees no file of your laptop), click **Create VM**. It takes 2–3 minutes (the first time it
+5. Click **+ New VM**, pick a name and a shared folder (or untick *Share folders* for a VM that
+   sees no file of your laptop; *Add another folder* shares more), click **Create VM**. It takes 2–3 minutes (the first time it
    downloads Debian, about 420 MB).
 6. **Terminal** opens a command line in the VM. The small arrow next to it picks the program: the
    Windows terminal or PuTTY (if installed). The VM sees the shared folder as `~/shared`.
@@ -106,15 +113,57 @@ dialog: the only password it should ever ask for is the Linux one.
 
 ## Ports
 
-*Ports to this laptop* (e.g. `8080, 5432, 3000:80`) makes services in the VM - say a Docker
-container published on port 8080 - reachable from apps on your laptop as `localhost:8080`.
-`3000:80` means laptop port 3000 to VM port 80. Only your laptop sees them, not your network.
-TCP only. Without any forward, the laptop can also open `http://<VM address>:<port>` directly.
+*Settings* - *Ports* has two boxes, both with ports like `8080, 5432, 3000:80` (`3000:80` means
+laptop port 3000 to VM port 80). TCP only.
+
+| Box | Who reaches the port | Default |
+|---|---|---|
+| *Only this laptop* | apps on your laptop, as `localhost:8080` | empty |
+| *Also my network* | other computers on your home network, as `http://<laptop>:4200` - and the laptop too | off |
+
+### Only this laptop
+
+Makes services in the VM - say a Docker container published on port 8080 - reachable from apps
+on your laptop as `localhost:8080`. Only your laptop sees them, not your network.
+(The New VM dialog calls this box *Ports*; *Also my network* is in Settings once the VM exists.) Without any forward, the laptop can also open `http://<VM address>:<port>` directly.
 The VM still cannot reach anything on your laptop.
 
 Prefer that direct address for *looking at* pages: browsers treat every `localhost` port as the
 same site, so a page the VM serves on `localhost:8080` receives the cookies of your other
 `localhost` apps. Forward a port only when a Windows program needs it as `localhost`.
+
+### Also my network
+
+Off by default. For a web app or an API in the VM that other computers at home should use. In
+**Settings** - *Ports*, tick *Also my network* and list the ports next to it, e.g. `4200, 8083`
+(`8080:80` = laptop port 8080 to VM port 80). Then, on any computer of the same network:
+
+```
+http://strix:4200          (strix = this laptop's name; or its address, e.g. http://192.168.1.23:4200)
+```
+
+On the laptop itself `localhost:4200` works too, so list a port in one box only (Terrarium offers
+to take it out of *Only this laptop*). Untick the box to close the ports again;
+the list stays for next time. On the command line:
+
+```
+Set-AicVm agent1 -LanPorts 4200, 8083     on
+Set-AicVm agent1 -LanPortsOn $false       off (list kept);  -LanPortsOn $true: on again
+Test-AicLanPorts agent1                   check every port
+```
+
+It works like [SSH from other computers](#ssh-from-other-computers): Windows' port proxy on every
+address of the laptop, a firewall rule (*Terrarium - ports from the local network to ...*) for the
+laptop's own subnets on networks Windows calls **Private** or **Domain**, and the same offer to
+make a *Public* home network *Private*. Nothing changes in the VM, and the VM still cannot reach
+your network.
+
+The app in the VM must listen on `0.0.0.0` (all addresses), not only `127.0.0.1`. When you turn
+the ports on, and in *Test and secure*, Terrarium checks each one and says in the log what is
+wrong: the app is not running, it listens only inside the VM (`ng serve --host 0.0.0.0`,
+`npm run dev -- --host 0.0.0.0`), or a dev server refuses other host names - "Invalid Host
+header" (Angular: `--disable-host-check`; Vite: `server.allowedHosts`). The **Risks** column
+shows *network ports*; the risks are in [SECURITY.md](SECURITY.md#ports-to-the-network).
 
 ## SSH from other computers
 
@@ -136,7 +185,10 @@ How it works: Windows' port proxy listens on that port on every address of the l
 connections to the VM's SSH. A firewall rule (*Terrarium - SSH from the local network to ...*) lets
 in only computers of the laptop's own subnets, and only on networks Windows calls **Private** or
 **Domain** - in a cafe or hotel (*Public*) nobody gets in. If your home network is *Public* in
-Windows, nobody gets in there either: Windows Settings - Network - your network - *Private*.
+Windows, nobody gets in there either. Terrarium tells you so when you turn the option on, shows it in
+red in *Settings*, and offers to make that network *Private*. Do that only for your own network.
+On the command line, run `Set-AicLanNetworkPrivate`. In Windows, go to Settings - Network - your
+network - *Private*.
 
 The VM itself gains nothing: it still cannot open a connection into your network, it only
 answers connections made to it. The risks are in [SECURITY.md](SECURITY.md#ssh-from-the-network):
@@ -144,9 +196,31 @@ anyone on the network can try the password, and the AI is root, so it controls w
 that port. Turn it off when you no longer need it. The **Risks** column shows it as
 *SSH from network*.
 
+## Several shared folders
+
+*Add another folder* in *New VM* or *Settings* gives the VM more folders of this laptop. The first
+is `~/shared` in the VM, as before; the others get the folder's own name (`E:\Photos` becomes
+`~/photos`). Each row has the name in the VM and its own **Read-only** switch - share a
+reference folder read-only next to a writable work folder. Choose names that do not exist in the
+VM's home yet (e.g. not `Desktop`); Terrarium warns if one does, and the folder is then only at
+`/mnt/<name>`.
+
+Adding a folder, renaming it in the VM or switching read-only needs the VM running. Pointing a
+row at another folder and **Remove** also work with the VM off; *Remove* takes the folder away
+from the VM, its files stay on the laptop. Every folder is a door (see
+[Safety at a glance](#safety-at-a-glance)): share only what the AI needs.
+
+On the command line:
+
+```
+Set-AicVm agent1 -SharedFolder D:\Work\agent1, @{ Folder = 'E:\Photos'; Name = 'pics'; ReadOnly = $true }
+```
+
+The list replaces the VM's folders; a folder it already has keeps its name and read-only.
+
 ## A VM without a shared folder
 
-Untick **Share a folder of this laptop with the VM** in *New VM* or *Settings*. The VM then has no
+Untick **Share folders of this laptop with the VM** in *New VM* or *Settings*. The VM then has no
 share, no share account and no way to the laptop's file sharing: a firewall rule blocks port 445
 from its address, whatever Windows' own file-sharing rules allow. *Test and secure* checks that
 too. Work moves in and out with `git` (push from the
@@ -206,7 +280,7 @@ and a busy VM then freezes. Keep *at least* at 1024 MB or more (the default).
 ## Check it yourself
 
 Terrarium runs as Administrator and changes Windows: Hyper-V, a virtual switch and NAT,
-firewall rules, a local account and an SMB share per VM, port forwards. Before the first run -
+firewall rules, a local account per VM and an SMB share per shared folder, port forwards. Before the first run -
 and after every update - it is worth a look:
 
 - **Where it came from.** Download it from the GitHub repository, not from a copy someone sent
@@ -215,10 +289,20 @@ and after every update - it is worth a look:
   `Terrarium.ps1`. In the script, nearly every Windows change is logged as a `Cmd` line before it
   runs (`Write-AicLog ... -Level Cmd`), so the log file of a first run shows what was done.
 - **What it downloads.** Search the script for `https://`. Windows downloads only the Debian
-  image (`cloud.debian.org`, checked against Debian's SHA512 list); Docker, Claude Code and Codex
+  image (`cloud.debian.org`, checked against Debian's SHA512 list) and, at start, the one-line
+  `version.txt` of this repository (see [Updates](#updates)); Docker, Claude Code and Codex
   - only if you tick them - are fetched from their official sources by the VM, into the VM.
 - **No surprises.** No telemetry, no auto-update, nothing runs in the background on Windows
   besides Hyper-V's own VMs and Windows' port forwarding.
+
+## Updates
+
+When the window starts, Terrarium reads `version.txt` from this repository on GitHub. If it
+names a newer version, the top right corner says *version ... is available - download* and the
+log has the link; nothing is downloaded or installed by itself. Offline, nothing is shown. The
+request sends nothing but itself (GitHub sees your address, as with any download). To turn it off,
+put `{ "CheckForUpdates": false }` in `config.json` (in `.aicage` or next to `Terrarium.ps1`).
+In the console: `Get-AicLatestVersion`.
 - **Ask an AI to review it** - in a Terrarium VM, of course.
 
 ## Git repositories in a shared folder

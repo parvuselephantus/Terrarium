@@ -15,7 +15,7 @@ of your files, your home, office or cowork network, or other VMs.
 **How to start:** unzip the download, read the two files inside (they are plain text), then
 double-click `Terrarium.cmd`. The [Start](#start) section below explains every step.
 
-https://github.com/user-attachments/assets/cb3d2f92-6332-47be-be5d-978e01c5d82f
+https://github.com/user-attachments/assets/685b9f1e-c72f-44c1-a829-ee322638b12d
 
 *The 5-minute introduction: installing, creating a VM, everyday use and what keeps it safe.
 Full quality: [terrarium-intro.mp4](https://github.com/parvuselephantus/Terrarium/releases/download/v1.3.0/terrarium-intro.mp4)

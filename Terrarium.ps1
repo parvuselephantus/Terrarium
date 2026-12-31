@@ -1,5 +1,5 @@
 <#
-Terrarium 1.4.0 - the AI cage: isolated Debian VMs on Hyper-V for AI agents.
+Terrarium 1.4.1 - the AI cage: isolated Debian VMs on Hyper-V for AI agents.
 (Formerly "AI Cage": internal names - the .aicage folder, the AICage switch, the Aic commands -
 keep the old name so existing VMs go on working.)
 Start it with Terrarium.cmd (it asks for Administrator rights).   Terrarium.cmd console = commands only.
@@ -360,7 +360,7 @@ function New-AicSeedIso {
 # settings) and the program folder ("Program"). Each VM is in one of them, chosen when it is
 # made; Terrarium looks in both. Root is the Home place ("Root" in config.json overrides it).
 
-$script:AicVersion = '1.4.0'
+$script:AicVersion = '1.4.1'
 
 # Terrarium.ps1 (the single-file build) passes the tool folder as $AicToolRoot; the module form
 # (development) finds it as the parent of the module folder.
@@ -1288,6 +1288,17 @@ function ConvertTo-AicAclKey([string]$Ip) {
     return $Ip
 }
 
+function Get-AicAclAddress($Acl) {
+    # The remote address of a port ACL. What Get-VMNetworkAdapterAcl returns does not call it like
+    # the parameter of Add-VMNetworkAdapterAcl does, and Microsoft documents no name. '' when
+    # neither name exists: Sync-AicIsolation then builds the filter again, which is always safe.
+    foreach ($n in 'RemoteAddress', 'RemoteIPAddress') {
+        if ($Acl.PSObject.Properties[$n] -and "$($Acl.$n)") { return "$($Acl.$n)" }
+    }
+    Write-AicLog "Port ACL without a known address property: $(@($Acl.PSObject.Properties | ForEach-Object { $_.Name }) -join ', ')" -Level Debug
+    return ''
+}
+
 function Sync-AicIsolation {
     # Strict VMs: brings the network filter up to date when the laptop's routes changed (VPN
     # connected or disconnected) or config.json's BlockRanges did. Returns $true when it changed.
@@ -1296,7 +1307,7 @@ function Sync-AicIsolation {
     $rules = @(Get-AicAllowRules -State $State)
     $want = @(Get-AicDenyRanges -Allow @($rules | ForEach-Object { $_.Ip } | Select-Object -Unique) | ForEach-Object { ConvertTo-AicAclKey $_ } | Sort-Object -Unique)
     $have = @(Get-VMNetworkAdapterAcl -VMName $State.Name -ErrorAction SilentlyContinue | Where-Object Action -eq 'Deny' |
-        ForEach-Object { ConvertTo-AicAclKey "$($_.RemoteIPAddress)" } | Sort-Object -Unique)
+        ForEach-Object { Get-AicAclAddress $_ } | Where-Object { $_ } | ForEach-Object { ConvertTo-AicAclKey $_ } | Sort-Object -Unique)
     $new = @($want | Where-Object { $have -notcontains $_ })
     $gone = @($have | Where-Object { $want -notcontains $_ })
     # Hyper-V may write the allow rules back in another form, so what was applied is remembered in
@@ -1723,33 +1734,60 @@ function Set-AicExtendedAcl {
     }
 }
 
-function Sync-AicVmHostNames {
-    # Puts the names of allowed computers and VMs into the VM's /etc/hosts: the VM cannot look up
-    # .local names itself. Quiet when nothing changed; a VM that is off gets them later.
-    param([Parameter(Mandatory)]$State)
+function Get-AicHostNameLines($State) {
+    # The /etc/hosts lines a VM should have for what it may reach.
     $states = @(Get-AicState)
-    $lines = @(foreach ($e in @(Get-AicAllow $State)) {
+    foreach ($e in @(Get-AicAllow $State)) {
         $ip = $e.Ip
         if ($e.Kind -eq 'Vm') { $ip = $states | Where-Object { $_.Name -eq $e.Name } | Select-Object -First 1 | ForEach-Object { $_.Ip } }
         if ($ip -and $e.Name -ne $ip) { "$ip $($e.Name) # terrarium" }
-    })
-    $want = $lines -join "`n"
-    $have = if ($State.PSObject.Properties['HostNames']) { "$($State.HostNames)" } else { '' }
-    if ($want -eq $have) { return $false }
+    }
+}
+
+function Test-AicHostNamesPending($State) {
+    # Are there names the VM has not got yet, or old ones to take away?
+    if (-not $State.PSObject.Properties['AllowHosts']) { return $false }
+    if (-not $State.PSObject.Properties['HostNames']) { return $true }
+    return "$($State.HostNames)" -ne (@(Get-AicHostNameLines $State) -join "`n")
+}
+
+function Sync-AicVmHostNames {
+    # Puts the names of allowed computers and VMs into the VM's /etc/hosts: the VM cannot look up
+    # .local names itself. Also into cloud-init's template, from which it writes /etc/hosts anew at
+    # every boot. Quiet when nothing changed; a VM that is off gets them when it starts.
+    # -Verify: look into the VM even when the names were written before. $true when it wrote.
+    param([Parameter(Mandatory)]$State, [switch]$Verify)
+    if (-not $State.PSObject.Properties['AllowHosts']) { return $false }
+    if (-not $Verify -and -not (Test-AicHostNamesPending $State)) { return $false }
     if ("$((Get-VM -Name $State.Name).State)" -ne 'Running' -or -not (Test-AicTcpPort -Ip $State.Ip -Port 22)) { return $false }
+    $lines = @(Get-AicHostNameLines $State)
+    $want = $lines -join "`n"
     $script = @'
 sudo -n true 2>/dev/null || { echo NOSUDO; exit 0; }
-sudo sed -i '/# terrarium$/d' /etc/hosts && echo '__LINES__' | base64 -d | sudo tee -a /etc/hosts >/dev/null && echo WRITTEN
+want=$(echo '__LINES__' | base64 -d)
+res=SAME
+for f in /etc/hosts /etc/cloud/templates/hosts.debian.tmpl; do
+  [ -f "$f" ] || continue
+  [ "$(sudo grep '# terrarium$' "$f")" = "$want" ] && continue
+  sudo sed -i -e '/# terrarium$/d' -e '$a\' "$f" || { echo FAILED; exit 0; }
+  if [ -n "$want" ]; then printf '%s\n' "$want" | sudo tee -a "$f" >/dev/null || { echo FAILED; exit 0; }; fi
+  res=WRITTEN
+done
+echo $res
 '@
-    $text = if ($want) { "$want`n" } else { '' }
-    $out = @(Invoke-AicSsh -State $State -Quiet -Script $script.Replace('__LINES__', (ConvertTo-AicB64 $text))) -join ' '
-    if ($out -notmatch 'WRITTEN') {
-        Write-AicLog "Could not write names into the VM's /etc/hosts$(if ($out -match 'NOSUDO') { ' (sudo there asks for a password)' }): use the addresses, or add there: $($lines -join '; ')" -Level Warn
+    # Assigned first: the lines arrive as one array, which @(...) around the call would not unpack.
+    $out = Invoke-AicSsh -State $State -Quiet -Script $script.Replace('__LINES__', (ConvertTo-AicB64 "$want`n"))
+    $out = @($out) -join ' '
+    if ($out -notmatch 'WRITTEN|SAME') {
+        Write-AicLog "Could not write names into the VM's /etc/hosts$(if ($out -match 'NOSUDO') { ' (sudo there asks for a password)' }): use the addresses, or change it there to: $(if ($lines.Count) { $lines -join '; ' } else { 'no lines ending in # terrarium' })" -Level Warn
         return $false
     }
+    if (Test-AicHostNamesPending $State) {
+        $State | Add-Member -NotePropertyName HostNames -NotePropertyValue $want -Force
+        Save-AicState $State
+    }
+    if ($out -notmatch 'WRITTEN') { return $false }
     Write-AicLog "Names in the VM's /etc/hosts: $(if ($lines.Count) { ($lines -replace ' # terrarium$', '') -join '; ' } else { 'none' })" -Level Info
-    $State | Add-Member -NotePropertyName HostNames -NotePropertyValue $want -Force
-    Save-AicState $State
     return $true
 }
 
@@ -2131,7 +2169,7 @@ function Get-AicVmListeners {
     # Nothing when the VM cannot be asked.
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][int]$Port)
     try {
-        $out = @(Invoke-AicSsh -State $State -Quiet -LogLevel Debug -Script "# Terrarium: what listens on port $Port`nss -Hltn 2>/dev/null | awk '{print `$4}'")
+        $out = Invoke-AicSsh -State $State -Quiet -LogLevel Debug -Script "# Terrarium: what listens on port $Port`nss -Hltn 2>/dev/null | awk '{print `$4}'"
     } catch { return $null }
     return ,@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match "[:\]]$Port`$" })
 }
@@ -3175,7 +3213,12 @@ function Invoke-AicVmCheck {
         Wait-AicSsh -State $State -TimeoutSeconds 60
     }
 
-    $upd = @(Update-AicProtection -State $State)
+    $upd = @(Update-AicProtection -State $State -Verify)
+    # A link needs the other VM's filter too.
+    foreach ($e in @(Get-AicAllow $State | Where-Object { $_.Kind -eq 'Vm' })) {
+        $o = Get-AicState -Name $e.Name
+        try { if ($o -and (Sync-AicIsolation -State $o)) { $upd += "network filter of $($e.Name)" } } catch { Write-AicLog "Network filter of $($e.Name): $($_.Exception.Message)" -Level Error }
+    }
     if ($upd.Count) { Write-AicLog "Updated: $($upd -join ', ')" -Level Info }
     $results = Invoke-AicStep 'Isolation tests (from inside the VM)' { Invoke-AicIsolationTest -State $State }
     $bad = @($results | Where-Object { Test-AicSecurityFailure $_ })
@@ -3267,7 +3310,8 @@ function Invoke-AicIsolationTest {
         $others += $ips | Select-Object -Unique
     }
 
-    # Allowed on purpose: these ports are reported, not expected to be blocked. Ping is never
+    # Allowed on purpose: these ports should answer (no answer is a failed test, but not a security
+    # failure, so there is no repair or quarantine for it). Ping is never
     # allowed, so a computer that answers it shows that its port rules do not work.
     $rules = @(Get-AicAllowRules -State $s | Where-Object { $_.Direction -eq 'Outbound' })
     $allowed = @($rules | Where-Object { $_.Port -ne '*' } | ForEach-Object { "$($_.Ip):$($_.Port)" }) -join ' '
@@ -3297,7 +3341,7 @@ r "Laptop `$HOST port 5985 (PowerShell remoting)" blocked `$(tcp `$HOST 5985)
 [ -n "`$LANIP" ] && r "Laptop Wi-Fi/LAN address `$LANIP (ping)" `$LAN `$(png `$LANIP)
 [ -n "`$LANIP" ] && r "Laptop Wi-Fi/LAN address `$LANIP port 445" `$LAN `$(tcp `$LANIP 445)
 for o in `$OTHERS; do r "Other VM `$o (ping)" blocked `$(png `$o); r "Other VM `$o port 22" `$(want `$o 22 blocked) `$(tcp `$o 22); done
-for a in `$ALLOWED; do [ "`$(tcp `${a%:*} `${a#*:})" = open ] && r "Allowed: `${a%:*} port `${a#*:}" any open || r "Allowed: `${a%:*} port `${a#*:}" any 'no answer'; done
+for a in `$ALLOWED; do [ "`$(tcp `${a%:*} `${a#*:})" = open ] && r "Allowed: `${a%:*} port `${a#*:}" open open || r "Allowed: `${a%:*} port `${a#*:}" open 'no answer'; done
 for h in `$HOSTS; do r "Allowed computer `$h (ping, not allowed)" `$LAN `$(png `$h); done
 if sudo -n true 2>/dev/null; then
   sudo mkdir -p /tmp/aicage-cdrive
@@ -3311,13 +3355,19 @@ else r 'Laptop C: drive (C$ share)' denied 'skipped (sudo needs a password)'; fi
 exit 0
 "@
     $lines = Invoke-AicSsh -State $s -Script $script -Quiet
+    $offIps = @(Get-AicAllow $s | Where-Object { $_.Kind -eq 'Vm' } | ForEach-Object {
+            $v = Get-VM -Name $_.Name -ErrorAction SilentlyContinue
+            if (-not $v -or "$($v.State)" -ne 'Running') { Get-AicState -Name $_.Name | ForEach-Object { $_.Ip } }
+        })
     $results = foreach ($l in $lines) {
         if ($l -notmatch '^RESULT\|') { continue }
         $p = $l.Split('|')
         $exp = $p[2]; $act = $p[3]
+        if ($act -eq 'no answer' -and $offIps -contains $p[1].Split(' ')[1]) { $act = 'skipped (that VM is off)' }
         $status = if ($exp -eq 'any') { 'INFO' } elseif ($exp -eq $act) { 'PASS' } elseif ($act -like 'skipped*') { 'SKIP' } else { 'FAIL' }
         $lvl = @{ PASS = 'Ok'; FAIL = 'Error'; INFO = 'Info'; SKIP = 'Warn' }[$status]
         Write-AicLog ('{0,-4}  {1,-46} expected {2,-8} got {3}' -f $status, $p[1], $exp, $act) -Level $lvl
+        if ($act -eq 'no answer') { Write-AicLog '      Is that computer on, does a program listen on this port there, and does its own firewall let it in?' -Level Warn }
         [pscustomobject]@{ Test = $p[1]; Expected = $exp; Actual = $act; Status = $status }
     }
 
@@ -3477,11 +3527,12 @@ echo CLEARED
 function Update-AicProtection {
     # The protections that can change without anything being wrong: the network filter follows the
     # laptop's routes, and older VMs lose the laptop's name. Quiet when nothing changed.
-    param([Parameter(Mandatory)]$State)
+    # -Verify: also look into the VM whether the names are still there.
+    param([Parameter(Mandatory)]$State, [switch]$Verify)
     $changed = @()
     try { if (Sync-AicIsolation -State $State) { $changed += 'network filter' } } catch { Write-AicLog "Network filter of $($State.Name): $($_.Exception.Message)" -Level Warn }
     try { if (Disable-AicHostInfo -State $State) { $changed += 'laptop name hidden' } } catch { Write-AicLog "Data Exchange of $($State.Name): $($_.Exception.Message)" -Level Warn }
-    try { if (Sync-AicVmHostNames -State $State) { $changed += 'names of allowed computers' } } catch { Write-AicLog "Names in $($State.Name): $($_.Exception.Message)" -Level Warn }
+    try { if (Sync-AicVmHostNames -State $State -Verify:$Verify) { $changed += 'names of allowed computers' } } catch { Write-AicLog "Names in $($State.Name): $($_.Exception.Message)" -Level Warn }
     return $changed
 }
 
@@ -3943,6 +3994,7 @@ function Set-AicVm {
         # Checked first, so that nothing is half changed.
         if ($PSBoundParameters.ContainsKey('DesktopSize')) { $null = ConvertTo-AicDesktopSize $DesktopSize }
         $allow = @()
+        $linkErrors = @()
         if ($PSBoundParameters.ContainsKey('AllowHosts')) { $allow = @(ConvertTo-AicAllowList -Name $s.Name -Items $AllowHosts) }
 
         $memArgs = @{}
@@ -3980,10 +4032,13 @@ function Set-AicVm {
                 Save-AicState $s
                 foreach ($n in $peers) {
                     $o = Get-AicState -Name $n
-                    if ($o) { [void](Sync-AicIsolation -State $o) }
+                    # One VM's trouble must not keep the names and the other settings from being applied.
+                    try { if ($o) { [void](Sync-AicIsolation -State $o) } }
+                    catch { Write-AicLog "Network filter of ${n}: $($_.Exception.Message)" -Level Error; $n }
                 }
-            }
+            } | Where-Object { $peers -contains $_ } | ForEach-Object { $linkErrors += $_ }
             try { [void](Sync-AicVmHostNames -State $s) } catch { Write-AicLog "Names in the VM: $($_.Exception.Message)" -Level Warn }
+            if ((Test-AicHostNamesPending $s) -and $vm.State -ne 'Running') { Write-AicLog "$Name is off: it gets the names of these computers when Terrarium starts it" -Level Info }
             Write-AicAllowInfo -State $s
         }
         $vmRunning = $vm.State -eq 'Running'
@@ -4057,6 +4112,7 @@ function Set-AicVm {
             Save-AicState $s
             Write-AicLog "Desktop clipboard: $(if ($Clipboard) { 'on - both ways' } else { 'off' }) (from the next Remote Desktop connection)" -Level Ok
         }
+        if ($linkErrors.Count) { throw "The settings of $Name are saved, but the network filter of $($linkErrors -join ', ') could not be changed, so the link with it may not work, or a removed one may still be open. Click Test and secure for $($linkErrors -join ', ')." }
         Get-AicVm -Name $Name
     }
 }
@@ -4071,6 +4127,10 @@ function Start-AicVm {
         Write-AicLog "Start-VM $Name" -Level Cmd
         Start-VM -Name $Name
         if ($Wait) { Wait-AicSsh -State $s -TimeoutSeconds 180; Write-AicLog "$Name is up at $($s.Ip)" -Level Ok }
+        elseif (Test-AicHostNamesPending $s) {
+            Write-AicLog 'Waiting for the VM, to write the names of allowed computers into it' -Level Info
+            try { Wait-AicSsh -State $s -TimeoutSeconds 180 } catch { Write-AicLog $_.Exception.Message -Level Warn }
+        }
         try { [void](Disable-AicHostInfo -State $s) } catch { Write-AicLog "Data Exchange: $($_.Exception.Message)" -Level Warn }
         try { [void](Sync-AicVmHostNames -State $s) } catch { Write-AicLog "Names in the VM: $($_.Exception.Message)" -Level Warn }
     }
@@ -4107,6 +4167,7 @@ function Restart-AicVm {
             Start-VM -Name $Name
             Wait-AicSsh -State $s -TimeoutSeconds 180
         }
+        try { [void](Sync-AicVmHostNames -State $s) } catch { Write-AicLog "Names in the VM: $($_.Exception.Message)" -Level Warn }
         Write-AicLog "$Name is up again. Diagnose now shows the log of the boot before the restart." -Level Ok
     }
 }
@@ -4229,7 +4290,8 @@ failed=$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | awk '{p
 exit 0
 '@
                 $script = $script.Replace('__JOURNAL__', $script:AicJournalSetup.Replace("'", "'\''"))
-                foreach ($l in @(Invoke-AicSsh -State $s -Script $script -Quiet)) {
+                $out = Invoke-AicSsh -State $s -Script $script -Quiet
+                foreach ($l in @($out)) {
                     if ($l -like 'PROBLEM|*') { $problems.Add($l.Substring(8)); Write-AicLog $l.Substring(8) -Level Warn }
                     else { Write-AicLog $l -Level Guest }
                 }

@@ -21,7 +21,9 @@ https://github.com/user-attachments/assets/685b9f1e-c72f-44c1-a829-ee322638b12d
 Full quality: [terrarium-intro.mp4](https://github.com/parvuselephantus/Terrarium/releases/download/v1.3.0/terrarium-intro.mp4)
 ([1.3.0 release](https://github.com/parvuselephantus/Terrarium/releases/tag/v1.3.0)).*
 
-Version 1.4.0 - new: a *Strict* VM can reach [one computer or another VM](#one-computer-or-another-vm),
+Version 1.4.1 repairs links between two *Strict* VMs, writes the names of allowed computers into the VM
+at Apply (they stay after a restart), and makes *Diagnose* show the problems it finds again.
+1.4.0 added: a *Strict* VM can reach [one computer or another VM](#one-computer-or-another-vm),
 only on the ports you list, while the rest of your network stays blocked. In *Settings*, *Network*,
 *Shared folders* and *Ports* are now closed sections with a short summary; click one to open it.
 1.3.0 added [ports for your home network](#also-my-network): other computers at home open
@@ -225,7 +227,7 @@ Set-AicVm agent1 -AllowHosts 'mypc.local: 22, 8080', 'agent2: 22'
 - **Names are looked up once, by Windows,** when you click Apply (the VM cannot see `.local` names).
   Terrarium shows the address, keeps it (`mypc.local=192.168.1.50: 22`) and writes the name into the
   VM's `/etc/hosts`, so `ssh me@mypc.local` works there. If the VM is off, the name is written
-  later, at the latest by *Test and secure*.
+  when Terrarium starts it. It stays there across restarts of the VM.
 - **Give that computer a fixed address** in your router (DHCP reservation). If its address changes,
   the VM no longer reaches it; *Test and secure* says so. Take the `=192.168.1.50` part out of the
   line and click Apply to look it up again.
@@ -233,8 +235,9 @@ Set-AicVm agent1 -AllowHosts 'mypc.local: 22, 8080', 'agent2: 22'
 - A connection that is silent for an hour is dropped; for SSH, set `ServerAliveInterval 60`.
 - The laptop itself cannot be listed. Links between VMs also work when one of them is *Open*.
 
-*Test and secure* reports whether each allowed port answers, and that ping to that computer is
-still blocked. The **Risks** column shows *may reach mypc.local (22, 8080)*; the risks are in
+Apply puts all of this in place at once, in both VMs of a link. *Test and secure* only checks and
+repairs it: an allowed port that does not answer is a failed test (unless that VM is off), and ping
+to that computer must still be blocked. The **Risks** column shows *may reach mypc.local (22, 8080)*; the risks are in
 [SECURITY.md](SECURITY.md#allowed-computers-and-vms).
 
 ## Several shared folders

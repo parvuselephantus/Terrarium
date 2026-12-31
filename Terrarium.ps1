@@ -1,5 +1,5 @@
 <#
-Terrarium 1.3.0 - the AI cage: isolated Debian VMs on Hyper-V for AI agents.
+Terrarium 1.4.0 - the AI cage: isolated Debian VMs on Hyper-V for AI agents.
 (Formerly "AI Cage": internal names - the .aicage folder, the AICage switch, the Aic commands -
 keep the old name so existing VMs go on working.)
 Start it with Terrarium.cmd (it asks for Administrator rights).   Terrarium.cmd console = commands only.
@@ -360,7 +360,7 @@ function New-AicSeedIso {
 # settings) and the program folder ("Program"). Each VM is in one of them, chosen when it is
 # made; Terrarium looks in both. Root is the Home place ("Root" in config.json overrides it).
 
-$script:AicVersion = '1.3.0'
+$script:AicVersion = '1.4.0'
 
 # Terrarium.ps1 (the single-file build) passes the tool folder as $AicToolRoot; the module form
 # (development) finds it as the parent of the module folder.
@@ -1259,15 +1259,27 @@ function Get-AicRoutedRanges {
     return $out
 }
 
-function Get-AicDenyRanges {
-    $hostIp = Get-AicHostIp
-    $list = @()
+function Get-AicBlockedRanges {
+    # Every IPv4 range Strict denies, as a.b.c.d/len, before anything is taken out of it.
     $extra = @(@((Get-AicConfig).BlockRanges) | Where-Object { $_ }) + @(Get-AicRoutedRanges)
-    foreach ($r in @($script:AicLanRanges) + $extra) {
-        if ($r -notmatch '/') { $r = "$r/32" }
-        $list += Split-AicCidr -Cidr $r -ExcludeIp $hostIp
+    foreach ($r in @($script:AicLanRanges) + $extra) { if ($r -match '/') { $r } else { "$r/32" } }
+}
+
+function Get-AicDenyRanges {
+    # The blocks to deny: all blocked ranges minus the laptop's address on the VM switch and the
+    # addresses in $Allow (those get their own, port-exact rules - see Set-AicIsolation).
+    param([string[]]$Allow = @())
+    $list = @()
+    foreach ($r in @(Get-AicBlockedRanges)) {
+        $pieces = @($r)
+        foreach ($x in @(Get-AicHostIp) + @($Allow | Where-Object { $_ })) {
+            $next = @()
+            foreach ($q in $pieces) { $next += Split-AicCidr -Cidr (ConvertTo-AicAclKey $q) -ExcludeIp $x }
+            $pieces = $next
+        }
+        $list += $pieces
     }
-    return , (@($list | ForEach-Object { $_ -replace '/32$', '' } | Select-Object -Unique) + $script:AicLanRanges6)
+    return @($list | ForEach-Object { $_ -replace '/32$', '' } | Select-Object -Unique) + $script:AicLanRanges6
 }
 
 function ConvertTo-AicAclKey([string]$Ip) {
@@ -1281,15 +1293,20 @@ function Sync-AicIsolation {
     # connected or disconnected) or config.json's BlockRanges did. Returns $true when it changed.
     param([Parameter(Mandatory)]$State)
     if ($State.Isolation -ne 'Strict' -or -not (Get-VM -Name $State.Name -ErrorAction SilentlyContinue)) { return $false }
-    $want = @(Get-AicDenyRanges | ForEach-Object { ConvertTo-AicAclKey $_ } | Sort-Object -Unique)
+    $rules = @(Get-AicAllowRules -State $State)
+    $want = @(Get-AicDenyRanges -Allow @($rules | ForEach-Object { $_.Ip } | Select-Object -Unique) | ForEach-Object { ConvertTo-AicAclKey $_ } | Sort-Object -Unique)
     $have = @(Get-VMNetworkAdapterAcl -VMName $State.Name -ErrorAction SilentlyContinue | Where-Object Action -eq 'Deny' |
         ForEach-Object { ConvertTo-AicAclKey "$($_.RemoteIPAddress)" } | Sort-Object -Unique)
     $new = @($want | Where-Object { $have -notcontains $_ })
     $gone = @($have | Where-Object { $want -notcontains $_ })
-    if (-not $new.Count -and -not $gone.Count) { return $false }
+    # Hyper-V may write the allow rules back in another form, so what was applied is remembered in
+    # the VM's state, and their number is compared.
+    $applied = if ($State.PSObject.Properties['FilterRules']) { "$($State.FilterRules)" } else { '' }
+    $exact = $applied -eq (Get-AicAllowSignature $rules) -and @(Get-AicExtendedAcl -VmName $State.Name).Count -eq (Get-AicExtendedAclCount $rules)
+    if (-not $new.Count -and -not $gone.Count -and $exact) { return $false }
     if ($new.Count) { Write-AicLog "$($State.Name): denying new networks: $($new -join ', ')" -Level Info }
-    if ($gone.Count) { Write-AicLog "$($State.Name): networks no longer routed: $($gone -join ', ')" -Level Debug }
-    Set-AicIsolation -VmName $State.Name -Isolation 'Strict'
+    if ($gone.Count) { Write-AicLog "$($State.Name): no longer denied as a whole: $($gone -join ', ')" -Level Debug }
+    Set-AicIsolation -State $State
     return $true
 }
 
@@ -1491,23 +1508,262 @@ function Remove-AicHostNetwork {
 }
 
 function Set-AicIsolation {
-    # Replaces all port ACLs on the VM's network adapter. Rules live on the host side, so root
-    # inside the VM cannot change them.
-    param([Parameter(Mandatory)][string]$VmName, [ValidateSet('Strict', 'Open')][string]$Isolation)
+    # Replaces the network filter on the VM's network adapter. Rules live on the host side, so root
+    # inside the VM cannot change them. Two kinds, and no address is ever in both, so we never
+    # depend on which of them Hyper-V looks at first:
+    # - port ACLs deny whole ranges (they know addresses only, no ports);
+    # - an address with an allowed port (State.AllowHosts) is left out of those ranges and gets
+    #   extended ACLs: deny everything, allow exactly the listed TCP ports, in one direction.
+    param([Parameter(Mandatory)]$State)
+    $VmName = $State.Name
+    $rules = @()
+    if ($State.Isolation -eq 'Strict') { $rules = @(Get-AicAllowRules -State $State) }
+    $failed = $null
+    try {
+        # Before the ranges below leave these addresses out.
+        Set-AicExtendedAcl -VmName $VmName -Rules $rules
+    } catch {
+        # Never leave an address out of the denied ranges without its own deny rules.
+        $failed = $_
+        Write-AicLog "Allowed computers: $($_.Exception.Message) - they stay blocked" -Level Error
+        $rules = @()
+    }
     $existing = @(Get-VMNetworkAdapterAcl -VMName $VmName -ErrorAction SilentlyContinue)
     if ($existing.Count) {
         Write-AicLog "Removing $($existing.Count) existing network filter rules" -Level Debug
         $existing | Remove-VMNetworkAdapterAcl
     }
-    if ($Isolation -eq 'Open') {
+    if ($State.Isolation -eq 'Open') {
         Write-AicLog 'Isolation: Open (VM may reach the local network)' -Level Warn
-        return
+    } else {
+        $ranges = @(Get-AicDenyRanges -Allow @($rules | ForEach-Object { $_.Ip } | Select-Object -Unique))
+        Write-AicLog "Isolation: Strict - $($ranges.Count) deny rules (all LAN ranges except $(Get-AicHostIp) and allowed computers, routed public networks, BlockRanges)" -Level Debug
+        foreach ($r in $ranges) {
+            Write-AicLog "Add-VMNetworkAdapterAcl -VMName $VmName -Direction Both -Action Deny -RemoteIPAddress $r" -Level Cmd
+            Add-VMNetworkAdapterAcl -VMName $VmName -Direction Both -Action Deny -RemoteIPAddress $r
+        }
     }
-    $ranges = Get-AicDenyRanges
-    Write-AicLog "Isolation: Strict - $($ranges.Count) deny rules (all LAN ranges except $(Get-AicHostIp), routed public networks, BlockRanges)" -Level Debug
-    foreach ($r in $ranges) {
-        Write-AicLog "Add-VMNetworkAdapterAcl -VMName $VmName -Direction Both -Action Deny -RemoteIPAddress $r" -Level Cmd
-        Add-VMNetworkAdapterAcl -VMName $VmName -Direction Both -Action Deny -RemoteIPAddress $r
+    $sig = Get-AicAllowSignature $rules
+    $old = if ($State.PSObject.Properties['FilterRules']) { "$($State.FilterRules)" } else { '' }
+    if ($sig -ne $old) {
+        $State | Add-Member -NotePropertyName FilterRules -NotePropertyValue $sig -Force
+        Save-AicState $State
+    }
+    if ($failed) { throw $failed }
+}
+
+# ---- Allowed computers and VMs ------------------------------------------------------------
+# State.AllowHosts: what a VM may reach although it is Strict - single computers of the local
+# network and other Terrarium VMs, each with its TCP ports. A computer is pinned to the address it
+# had when the user allowed it. Names are never looked up again on their own: whoever answers the
+# lookup (mDNS has no proof of identity) would otherwise choose what the VM may reach.
+
+$script:AicAclDenyWeight = 41000      # Terrarium's extended ACLs use weights 41000-42999
+$script:AicAclAllowWeight = 42000     # a higher weight is looked at first
+$script:AicAclIdleSeconds = 3600      # an allowed connection may be silent this long
+
+function Get-AicAllow($State) {
+    if ($State.PSObject.Properties['AllowHosts'] -and $State.AllowHosts) { return @($State.AllowHosts | Where-Object { $_ }) }
+    return @()
+}
+
+function Format-AicAllow {
+    <#
+    .SYNOPSIS
+    An allowed computer or VM as text, the way Set-AicVm -AllowHosts reads it.
+    #>
+    param([Parameter(Mandatory)]$Entry)
+    $who = if ($Entry.Kind -eq 'Vm' -or $Entry.Name -eq $Entry.Ip) { $Entry.Name } else { "$($Entry.Name)=$($Entry.Ip)" }
+    return "${who}: $(@($Entry.Ports) -join ', ')"
+}
+
+function Resolve-AicHostName([string]$Name) {
+    # IPv4 addresses of a name as Windows sees it (DNS, hosts file, mDNS for .local), without
+    # those that cannot be a computer on the local network.
+    $own = '{0}.*' -f (Get-AicConfig).SubnetBase
+    try { $all = @([Net.Dns]::GetHostAddresses($Name)) } catch { return }
+    $all | Where-Object { "$($_.AddressFamily)" -eq 'InterNetwork' } | ForEach-Object { "$_" } |
+        Where-Object { $_ -notlike $own -and $_ -notlike '127.*' } | Select-Object -Unique
+}
+
+function ConvertTo-AicAllowList {
+    <#
+    .SYNOPSIS
+    Checks and normalizes what a VM may reach: 'mypc.local: 22, 8080', '192.168.1.50: 22',
+    'nas=192.168.1.60: 445' (a name with its address), 'agent2: 22' (another Terrarium VM),
+    'agent2: *' (all TCP ports). One per line, or separated by semicolons. Looks names up.
+    #>
+    param([Parameter(Mandatory)][string]$Name, [AllowEmptyCollection()][AllowNull()][string[]]$Items)
+    $lines = @()
+    foreach ($l in @($Items | ForEach-Object { "$_" -split '[\r\n;]+' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+        # Unquoted on the command line, mypc.local:22,8080 arrives as two items.
+        if ($l -match '^(\d+|\*)$' -and $lines.Count) { $lines[-1] += ",$l" } else { $lines += $l }
+    }
+    if (-not $lines.Count) { return }
+    $states = @(Get-AicState)
+    $blocked = @(Get-AicBlockedRanges)
+    $laptop = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+    $seen = @{}
+    foreach ($l in $lines) {
+        if ($l -notmatch '^([^\s=:]+)\s*(?:=\s*([^\s=:]+)\s*)?:\s*(.+)$') { throw "'$l': add the ports after a colon, e.g. $(if ($l -match '^[A-Za-z0-9.-]+$') { $l } else { 'mypc.local' }): 22 (or * for all TCP ports)." }
+        $who = $Matches[1]; $ip = $Matches[2]; $portText = $Matches[3]
+        if ($who -notmatch '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$') { throw "'$who' is not a computer name or an IPv4 address." }
+
+        $ports = @()
+        foreach ($p in @($portText -split '[\s,]+' | Where-Object { $_ })) {
+            if ($p -eq '*') { $ports += '*'; continue }
+            if ($p -notmatch '^\d{1,5}$' -or [int]$p -lt 1 -or [int]$p -gt 65535) { throw "${who}: '$p' is not a port (1 to 65535, or * for all)." }
+            $ports += "$([int]$p)"
+        }
+        if ($ports -contains '*') { $ports = @('*') }
+        $ports = @($ports | Select-Object -Unique)
+        if (-not $ports.Count) { throw "${who}: name its ports, e.g. ${who}: 22 (or * for all ports)." }
+
+        $vm = $states | Where-Object { $_.Name -eq $who } | Select-Object -First 1
+        if ($vm -and $ip) { throw "${who} is a Terrarium VM: write it without an address." }
+        if (-not $vm) {
+            if (-not $ip) {
+                if ($who -match '^[\d.]+$') { $ip = $who }
+                else {
+                    $found = @(Resolve-AicHostName $who)
+                    if (-not $found.Count) { throw "Windows finds no address for '$who'. Is that computer on? You can give the address yourself: $who=192.168.1.50: $($ports -join ', ')" }
+                    if ($found.Count -gt 1) { throw "'$who' has several addresses ($($found -join ', ')). Choose one: $who=$($found[0]): $($ports -join ', ')" }
+                    $ip = $found[0]
+                }
+            }
+            if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or @($ip.Split('.') | Where-Object { [int]$_ -gt 255 }).Count) { throw "'$ip' is not an IPv4 address." }
+            $ip = @($ip.Split('.') | ForEach-Object { [int]$_ }) -join '.'
+            if ($who -match '^[\d.]+$') { $who = $ip }
+            $vm = $states | Where-Object { $_.Ip -eq $ip } | Select-Object -First 1
+        }
+        if ($vm) {
+            if ($vm.Name -eq $Name) { throw "$Name is this VM itself." }
+            $e = [pscustomobject][ordered]@{ Kind = 'Vm'; Name = $vm.Name; Ip = $null; Ports = $ports }
+            $key = $vm.Name
+        } else {
+            if ($ip -eq (Get-AicHostIp) -or $laptop -contains $ip) { throw "$who ($ip) is this laptop. Terrarium never opens the laptop itself to a VM." }
+            if ($ip -like ('{0}.*' -f (Get-AicConfig).SubnetBase)) { throw "$who ($ip) is in the VM network but is not a Terrarium VM." }
+            if (-not (Test-AicInRange $ip $blocked)) { throw "$who ($ip) is an internet address: Strict does not block it, so there is nothing to allow." }
+            $e = [pscustomobject][ordered]@{ Kind = 'Host'; Name = $who; Ip = $ip; Ports = $ports }
+            $key = $ip
+        }
+        if ($seen.ContainsKey($key)) { throw "$who is listed twice: put all its ports on one line." }
+        $seen[$key] = $true
+        $e
+    }
+}
+
+function Test-AicIsRouter {
+    <#
+    .SYNOPSIS
+    Is this address the router (default gateway) of a network the laptop is on?
+    #>
+    param([string]$Ip)
+    return [bool]($Ip -and @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -eq $Ip }).Count)
+}
+
+function Get-AicAllowRules {
+    # Port-exact rules for one VM's network adapter: out to what the VM may reach, and in from the
+    # VMs that may reach it (both adapters must let a connection between two VMs pass).
+    param([Parameter(Mandatory)]$State)
+    $others = @(Get-AicState | Where-Object { $_.Name -ne $State.Name -and $_.Ip })
+    foreach ($e in @(Get-AicAllow $State)) {
+        $ip = $e.Ip
+        if ($e.Kind -eq 'Vm') { $ip = $others | Where-Object { $_.Name -eq $e.Name } | Select-Object -First 1 | ForEach-Object { $_.Ip } }
+        if (-not $ip) { continue }
+        foreach ($p in @($e.Ports)) { [pscustomobject]@{ Direction = 'Outbound'; Ip = $ip; Port = $p } }
+    }
+    foreach ($o in $others) {
+        foreach ($e in @(Get-AicAllow $o | Where-Object { $_.Kind -eq 'Vm' -and $_.Name -eq $State.Name })) {
+            foreach ($p in @($e.Ports)) { [pscustomobject]@{ Direction = 'Inbound'; Ip = $o.Ip; Port = $p } }
+        }
+    }
+}
+
+function Get-AicAllowSignature($Rules) { return @($Rules | Where-Object { $_ } | ForEach-Object { "$($_.Direction) $($_.Ip) $($_.Port)" } | Sort-Object) -join '; ' }
+
+function Get-AicExtendedAclCount($Rules) {
+    $r = @($Rules | Where-Object { $_ })
+    return $r.Count + 2 * @($r | ForEach-Object { $_.Ip } | Select-Object -Unique).Count
+}
+
+function Get-AicExtendedAcl([string]$VmName) {
+    # Terrarium's own ones, known by their weight; others on the adapter are left alone.
+    if (-not (Get-Command Get-VMNetworkAdapterExtendedAcl -ErrorAction SilentlyContinue)) { return }
+    Get-VMNetworkAdapterExtendedAcl -VMName $VmName -ErrorAction SilentlyContinue |
+        Where-Object { [int]$_.Weight -ge $script:AicAclDenyWeight -and [int]$_.Weight -lt ($script:AicAclAllowWeight + 1000) }
+}
+
+function Set-AicExtendedAcl {
+    param([Parameter(Mandatory)][string]$VmName, [AllowEmptyCollection()][object[]]$Rules = @())
+    $old = @(Get-AicExtendedAcl -VmName $VmName)
+    if ($old.Count) {
+        Write-AicLog "Removing $($old.Count) existing rules for allowed computers" -Level Debug
+        $old | Remove-VMNetworkAdapterExtendedAcl
+    }
+    if (-not $Rules.Count) { return }
+    if (-not (Get-Command Add-VMNetworkAdapterExtendedAcl -ErrorAction SilentlyContinue)) { throw 'this Windows has no Add-VMNetworkAdapterExtendedAcl, which rules for single ports need' }
+    if ($Rules.Count -gt 900) { throw 'too many ports (more than 900)' }
+    $w = $script:AicAclDenyWeight
+    foreach ($ip in @($Rules | ForEach-Object { $_.Ip } | Select-Object -Unique)) {
+        foreach ($dir in 'Inbound', 'Outbound') {
+            Write-AicLog "Add-VMNetworkAdapterExtendedAcl -VMName $VmName -Direction $dir -Action Deny -RemoteIPAddress $ip -Weight $w" -Level Cmd
+            Add-VMNetworkAdapterExtendedAcl -VMName $VmName -Direction $dir -Action Deny -RemoteIPAddress $ip -Weight $w
+            $w++
+        }
+    }
+    $w = $script:AicAclAllowWeight
+    foreach ($r in $Rules) {
+        # Stateful: the answers of an allowed connection pass; the other side cannot open one.
+        $a = @{ VMName = $VmName; Direction = $r.Direction; Action = 'Allow'; RemoteIPAddress = $r.Ip; Protocol = 'TCP'; Weight = $w; Stateful = $true; IdleSessionTimeout = $script:AicAclIdleSeconds }
+        if ($r.Port -ne '*') { if ($r.Direction -eq 'Outbound') { $a.RemotePort = "$($r.Port)" } else { $a.LocalPort = "$($r.Port)" } }
+        Write-AicLog "Add-VMNetworkAdapterExtendedAcl -VMName $VmName -Direction $($r.Direction) -Action Allow -RemoteIPAddress $($r.Ip) -Protocol TCP $(if ($r.Direction -eq 'Outbound') { '-RemotePort' } else { '-LocalPort' }) $($r.Port) -Weight $w -Stateful `$true" -Level Cmd
+        Add-VMNetworkAdapterExtendedAcl @a
+        $w++
+    }
+}
+
+function Sync-AicVmHostNames {
+    # Puts the names of allowed computers and VMs into the VM's /etc/hosts: the VM cannot look up
+    # .local names itself. Quiet when nothing changed; a VM that is off gets them later.
+    param([Parameter(Mandatory)]$State)
+    $states = @(Get-AicState)
+    $lines = @(foreach ($e in @(Get-AicAllow $State)) {
+        $ip = $e.Ip
+        if ($e.Kind -eq 'Vm') { $ip = $states | Where-Object { $_.Name -eq $e.Name } | Select-Object -First 1 | ForEach-Object { $_.Ip } }
+        if ($ip -and $e.Name -ne $ip) { "$ip $($e.Name) # terrarium" }
+    })
+    $want = $lines -join "`n"
+    $have = if ($State.PSObject.Properties['HostNames']) { "$($State.HostNames)" } else { '' }
+    if ($want -eq $have) { return $false }
+    if ("$((Get-VM -Name $State.Name).State)" -ne 'Running' -or -not (Test-AicTcpPort -Ip $State.Ip -Port 22)) { return $false }
+    $script = @'
+sudo -n true 2>/dev/null || { echo NOSUDO; exit 0; }
+sudo sed -i '/# terrarium$/d' /etc/hosts && echo '__LINES__' | base64 -d | sudo tee -a /etc/hosts >/dev/null && echo WRITTEN
+'@
+    $text = if ($want) { "$want`n" } else { '' }
+    $out = @(Invoke-AicSsh -State $State -Quiet -Script $script.Replace('__LINES__', (ConvertTo-AicB64 $text))) -join ' '
+    if ($out -notmatch 'WRITTEN') {
+        Write-AicLog "Could not write names into the VM's /etc/hosts$(if ($out -match 'NOSUDO') { ' (sudo there asks for a password)' }): use the addresses, or add there: $($lines -join '; ')" -Level Warn
+        return $false
+    }
+    Write-AicLog "Names in the VM's /etc/hosts: $(if ($lines.Count) { ($lines -replace ' # terrarium$', '') -join '; ' } else { 'none' })" -Level Info
+    $State | Add-Member -NotePropertyName HostNames -NotePropertyValue $want -Force
+    Save-AicState $State
+    return $true
+}
+
+function Write-AicAllowInfo {
+    # What the VM may reach, and a warning when a name has moved to another address.
+    param([Parameter(Mandatory)]$State)
+    foreach ($e in @(Get-AicAllow $State)) {
+        Write-AicLog "Note: $($State.Name) may connect to $(Format-AicAllow $e) (Settings - Network - May also connect to)" -Level Warn
+        if ($e.Kind -eq 'Host' -and (Test-AicIsRouter $e.Ip)) { Write-AicLog "  $($e.Ip) is the router of this network" -Level Warn }
+        if ($e.Kind -eq 'Vm' -or $e.Name -eq $e.Ip) { continue }
+        $now = @(Resolve-AicHostName $e.Name)
+        if ($now.Count -and $now -notcontains $e.Ip) {
+            Write-AicLog "  $($e.Name) is now at $($now -join ', '), but the VM may reach only $($e.Ip). If that is right, take '=$($e.Ip)' out of the line in Settings and click Apply; a fixed address for that computer in the router avoids this." -Level Warn
+        }
     }
 }
 
@@ -2870,6 +3126,8 @@ function Show-AiCage {
   Set-AicVm agent1 -DesktopSize 1920x1080   desktop size (Fit: window that fits the screen, Full)
   Set-AicVm agent1 -LanSshPort 22   PuTTY from other PCs: putty ai@<this laptop>
   Set-AicVm agent1 -LanPorts 4200,8083   other PCs open http://<this laptop>:4200 (-LanPortsOn $false: off)
+  Set-AicVm agent1 -AllowHosts 'mypc.local: 22, 8080', 'agent2: 22'   the VM may reach these ports of
+                                   one computer at home and of another VM (@(): none)
   Set-AicLanNetworkPrivate         your own network is Public in Windows: make it Private
   Install-AicTool agent1 -Tool Desktop   add Docker, ClaudeCode, Codex or Desktop later
   Start-AicVm / Stop-AicVm / Restart-AicVm agent1   (Restart-AicVm -Force: hard reset)
@@ -2937,6 +3195,7 @@ function Invoke-AicVmCheck {
         if ($other) { Write-AicLog "Isolation OK, but $other other test(s) failed (see above)" -Level Warn }
         else { Write-AicLog "All tests passed ($($State.Isolation) isolation)" -Level Ok }
     }
+    Write-AicAllowInfo -State $State
     if (Get-AicLanSshPort $State) {
         Write-AicLog "Note: $($State.Name) accepts SSH logins from the local network on port $(Get-AicLanSshPort $State) (Settings - Advanced)" -Level Warn
     }
@@ -2954,7 +3213,7 @@ function Repair-AicVm {
     # Re-applies every host-side protection of one VM (idempotent).
     param([Parameter(Mandatory)]$State)
     Initialize-AicHostNetwork
-    Set-AicIsolation -VmName $State.Name -Isolation $State.Isolation
+    Set-AicIsolation -State $State
     Set-VMNetworkAdapter -VMName $State.Name -DhcpGuard On -RouterGuard On
     [void](Disable-AicHostInfo -State $State)
     if ((Test-AicHasShare $State) -and -not (Get-NetFirewallRule -Name "AICage-SMB-$($State.Name)" -ErrorAction SilentlyContinue)) { New-AicShareFirewallRule -State $State }
@@ -3008,10 +3267,19 @@ function Invoke-AicIsolationTest {
         $others += $ips | Select-Object -Unique
     }
 
+    # Allowed on purpose: these ports are reported, not expected to be blocked. Ping is never
+    # allowed, so a computer that answers it shows that its port rules do not work.
+    $rules = @(Get-AicAllowRules -State $s | Where-Object { $_.Direction -eq 'Outbound' })
+    $allowed = @($rules | Where-Object { $_.Port -ne '*' } | ForEach-Object { "$($_.Ip):$($_.Port)" }) -join ' '
+    $allPorts = @($rules | Where-Object { $_.Port -eq '*' } | ForEach-Object { $_.Ip }) -join ' '
+    $hosts = @(Get-AicAllow $s | Where-Object { $_.Kind -eq 'Host' -and $_.Ip -ne $gw } | ForEach-Object { $_.Ip }) -join ' '
+
     $lan = if ($strict) { 'blocked' } else { 'any' }
     $smb = if (Test-AicHasShare $s) { 'open' } else { 'blocked' }
     $script = @"
 HOST='$hostIp'; GW='$gw'; LANIP='$lanIp'; LAN='$lan'; OTHERS='$($others -join ' ')'
+ALLOWED=' $allowed '; ALLPORTS=' $allPorts '; HOSTS='$hosts'
+want() { case "`$ALLOWED`$ALLPORTS" in *" `$1:`$2 "*|*" `$1 "*) echo any;; *) echo "`$3";; esac; }
 r() { echo "RESULT|`$1|`$2|`$3"; }
 tcp() { timeout 3 bash -c "</dev/tcp/`$1/`$2" 2>/dev/null && echo open || echo blocked; }
 png() { ping -c 2 -W 2 "`$1" >/dev/null 2>&1 && echo reachable || echo blocked; }
@@ -3025,10 +3293,12 @@ r "Laptop `$HOST port 139 (NetBIOS)" blocked `$(tcp `$HOST 139)
 r "Laptop `$HOST port 3389 (Remote Desktop)" blocked `$(tcp `$HOST 3389)
 r "Laptop `$HOST port 5985 (PowerShell remoting)" blocked `$(tcp `$HOST 5985)
 [ -n "`$GW" ] && r "Router `$GW (ping)" `$LAN `$(png `$GW)
-[ -n "`$GW" ] && r "Router `$GW port 80 (admin page)" `$LAN `$(tcp `$GW 80)
+[ -n "`$GW" ] && r "Router `$GW port 80 (admin page)" `$(want `$GW 80 `$LAN) `$(tcp `$GW 80)
 [ -n "`$LANIP" ] && r "Laptop Wi-Fi/LAN address `$LANIP (ping)" `$LAN `$(png `$LANIP)
 [ -n "`$LANIP" ] && r "Laptop Wi-Fi/LAN address `$LANIP port 445" `$LAN `$(tcp `$LANIP 445)
-for o in `$OTHERS; do r "Other VM `$o (ping)" blocked `$(png `$o); r "Other VM `$o port 22" blocked `$(tcp `$o 22); done
+for o in `$OTHERS; do r "Other VM `$o (ping)" blocked `$(png `$o); r "Other VM `$o port 22" `$(want `$o 22 blocked) `$(tcp `$o 22); done
+for a in `$ALLOWED; do [ "`$(tcp `${a%:*} `${a#*:})" = open ] && r "Allowed: `${a%:*} port `${a#*:}" any open || r "Allowed: `${a%:*} port `${a#*:}" any 'no answer'; done
+for h in `$HOSTS; do r "Allowed computer `$h (ping, not allowed)" `$LAN `$(png `$h); done
 if sudo -n true 2>/dev/null; then
   sudo mkdir -p /tmp/aicage-cdrive
   if sudo mount -t cifs "//`$HOST/C`$" /tmp/aicage-cdrive -o credentials=/root/.smb-aicage,vers=3.1.1 >/dev/null 2>&1; then
@@ -3211,6 +3481,7 @@ function Update-AicProtection {
     $changed = @()
     try { if (Sync-AicIsolation -State $State) { $changed += 'network filter' } } catch { Write-AicLog "Network filter of $($State.Name): $($_.Exception.Message)" -Level Warn }
     try { if (Disable-AicHostInfo -State $State) { $changed += 'laptop name hidden' } } catch { Write-AicLog "Data Exchange of $($State.Name): $($_.Exception.Message)" -Level Warn }
+    try { if (Sync-AicVmHostNames -State $State) { $changed += 'names of allowed computers' } } catch { Write-AicLog "Names in $($State.Name): $($_.Exception.Message)" -Level Warn }
     return $changed
 }
 
@@ -3384,7 +3655,7 @@ function New-AicVm {
             Set-VMNetworkAdapter -VMName $Name -DhcpGuard On -RouterGuard On
         }
 
-        Invoke-AicStep "Network filter ($Isolation)" { Set-AicIsolation -VmName $Name -Isolation $Isolation }
+        Invoke-AicStep "Network filter ($Isolation)" { Set-AicIsolation -State $state }
 
         Invoke-AicStep 'Start VM and wait for SSH' {
             Remove-AicKnownHost -State $state
@@ -3578,6 +3849,7 @@ function Get-AicVm {
                 LanSshPort   = Get-AicLanSshPort $s
                 LanPorts     = @(Get-AicLanPorts $s)
                 LanPortList  = @(Get-AicLanPortList $s)
+                AllowHosts   = @(Get-AicAllow $s | ForEach-Object { Format-AicAllow $_ })
             }
         }
     }
@@ -3619,10 +3891,19 @@ function Set-AicVm {
     switches them on; @() removes them all.
     .PARAMETER LanPortsOn
     $false switches the network ports off and keeps the list; $true switches them on again.
+    .PARAMETER AllowHosts
+    Single computers of the local network, and other Terrarium VMs, that this VM may connect to
+    although it is Strict - the whole list, each with its TCP ports: 'mypc.local: 22, 8080',
+    '192.168.1.50: 22', 'nas=192.168.1.60: 445' (a name with its address), 'agent2: 22' (another
+    VM), 'agent2: *' (all ports). A name is looked up once, now, and its address kept. One
+    direction only: agent2 may not connect back unless its own list says so. @() removes them all.
     .PARAMETER Password
     New password of the Linux user (sudo, PuTTY, Desktop). The VM must be running.
     .EXAMPLE
     Set-AicVm agent1 -LanSshPort 22
+    .EXAMPLE
+    Set-AicVm agent1 -AllowHosts 'mypc.local: 22, 8080', 'agent2: 22'
+    agent1 reaches these ports of mypc.local and of the VM agent2; the rest stays blocked.
     .EXAMPLE
     Set-AicVm agent1 -LanPorts 4200, 8083
     Other computers at home open http://<this laptop>:4200. Set-AicVm agent1 -LanPortsOn $false
@@ -3649,6 +3930,7 @@ function Set-AicVm {
         [ValidateRange(0, 65535)][int]$LanSshPort,
         [AllowEmptyCollection()][string[]]$LanPorts,
         [bool]$LanPortsOn,
+        [AllowEmptyCollection()][string[]]$AllowHosts,
         [Security.SecureString]$Password
     )
     process {
@@ -3660,6 +3942,8 @@ function Set-AicVm {
         $running = $vm.State -ne 'Off'
         # Checked first, so that nothing is half changed.
         if ($PSBoundParameters.ContainsKey('DesktopSize')) { $null = ConvertTo-AicDesktopSize $DesktopSize }
+        $allow = @()
+        if ($PSBoundParameters.ContainsKey('AllowHosts')) { $allow = @(ConvertTo-AicAllowList -Name $s.Name -Items $AllowHosts) }
 
         $memArgs = @{}
         if ($PSBoundParameters.ContainsKey('MemoryMinMB')) { $memArgs.MinimumBytes = [int64]$MemoryMinMB * 1MB }
@@ -3683,9 +3967,24 @@ function Set-AicVm {
             Invoke-AicStep "Start with Windows: $AutoStart" { Set-VM -Name $Name -AutomaticStartAction $a -AutomaticStartDelay 20 }
         }
         if ($PSBoundParameters.ContainsKey('Isolation')) {
-            Invoke-AicStep "Network filter: $Isolation" { Set-AicIsolation -VmName $Name -Isolation $Isolation }
             $s.Isolation = $Isolation
+            Invoke-AicStep "Network filter: $Isolation" { Set-AicIsolation -State $s }
             Save-AicState $s
+        }
+        if ($PSBoundParameters.ContainsKey('AllowHosts')) {
+            # The other VM of a link has a filter too: it must let this one in (or no longer).
+            $peers = @(@(Get-AicAllow $s) + $allow | Where-Object { $_.Kind -eq 'Vm' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+            $s | Add-Member -NotePropertyName AllowHosts -NotePropertyValue $allow -Force
+            Invoke-AicStep "May also connect to: $(if ($allow.Count) { @($allow | ForEach-Object { Format-AicAllow $_ }) -join '; ' } else { 'nothing' })" {
+                Set-AicIsolation -State $s
+                Save-AicState $s
+                foreach ($n in $peers) {
+                    $o = Get-AicState -Name $n
+                    if ($o) { [void](Sync-AicIsolation -State $o) }
+                }
+            }
+            try { [void](Sync-AicVmHostNames -State $s) } catch { Write-AicLog "Names in the VM: $($_.Exception.Message)" -Level Warn }
+            Write-AicAllowInfo -State $s
         }
         $vmRunning = $vm.State -eq 'Running'
         if ($NoSharedFolder) {
@@ -3773,6 +4072,7 @@ function Start-AicVm {
         Start-VM -Name $Name
         if ($Wait) { Wait-AicSsh -State $s -TimeoutSeconds 180; Write-AicLog "$Name is up at $($s.Ip)" -Level Ok }
         try { [void](Disable-AicHostInfo -State $s) } catch { Write-AicLog "Data Exchange: $($_.Exception.Message)" -Level Warn }
+        try { [void](Sync-AicVmHostNames -State $s) } catch { Write-AicLog "Names in the VM: $($_.Exception.Message)" -Level Warn }
     }
 }
 
@@ -4039,6 +4339,18 @@ function Remove-AicVm {
                 Write-AicLog "deleted $dir" -Level Debug
             }
         }
+        # Its address is free again for another VM: no link from or to this one may stay.
+        & $try 'Links with other VMs' {
+            foreach ($o in @(Get-AicState | Where-Object { $_.Name -ne $Name })) {
+                $keep = @(Get-AicAllow $o | Where-Object { $_.Kind -ne 'Vm' -or $_.Name -ne $Name })
+                if ($keep.Count -ne @(Get-AicAllow $o).Count) {
+                    Write-AicLog "$($o.Name) may no longer connect to $Name" -Level Info
+                    $o | Add-Member -NotePropertyName AllowHosts -NotePropertyValue $keep -Force
+                    Save-AicState $o
+                }
+                [void](Sync-AicIsolation -State $o)
+            }
+        }
         $ownRoots = @(Get-AicLocations | ForEach-Object { (Join-Path (Get-AicLocationRoot $_) "data\$($script:AicDataDirs.Shared)").TrimEnd('\') + '\' })
         foreach ($sh in @(Get-AicShares $s)) {
             $own = @($ownRoots | Where-Object { $sh.Folder -like "$_*" }).Count -gt 0
@@ -4141,7 +4453,7 @@ function Uninstall-AiCage {
     Write-AicLog "Terrarium removed. Logs stay in $(Get-AicPath Logs)." -Level Ok
 }
 
-Export-ModuleMember -Function @('Test-AicHost', 'Enable-AicHyperV', 'New-AicVm', 'Remove-AicVm', 'Get-AicVm', 'Set-AicVm', 'Start-AicVm', 'Stop-AicVm', 'Connect-AicVm', 'Move-AicVm', 'Get-AicSetting', 'Set-AicSetting', 'Get-AicPuttyExe', 'Test-AicVm', 'Get-AicConfig', 'Get-AicLogPath', 'Remove-AicHostNetwork', 'Uninstall-AiCage', 'Protect-AicNetwork', 'Remove-AicLeftovers', 'Install-AicTool', 'Restart-AicVm', 'Debug-AicVm', 'ConvertTo-AicPortList', 'Get-AicShareWarnings', 'ConvertTo-AicMountName', 'Get-AicLatestVersion', 'ConvertFrom-AicVersionText', 'ConvertTo-AicDesktopSize', 'Get-AicDesktopPixels', 'Get-AicLanSshInfo', 'Get-AicLanSshDefaultPort', 'Get-AicLanPortsInfo', 'Test-AicLanPorts', 'Get-AicLanAddress', 'Set-AicLanNetworkPrivate', 'Register-AicLogSink', 'Unregister-AicLogSink', 'Show-AiCage')
+Export-ModuleMember -Function @('Test-AicHost', 'Enable-AicHyperV', 'New-AicVm', 'Remove-AicVm', 'Get-AicVm', 'Set-AicVm', 'Start-AicVm', 'Stop-AicVm', 'Connect-AicVm', 'Move-AicVm', 'Get-AicSetting', 'Set-AicSetting', 'Get-AicPuttyExe', 'Test-AicVm', 'Get-AicConfig', 'Get-AicLogPath', 'Remove-AicHostNetwork', 'Uninstall-AiCage', 'Protect-AicNetwork', 'Remove-AicLeftovers', 'Install-AicTool', 'Restart-AicVm', 'Debug-AicVm', 'ConvertTo-AicPortList', 'ConvertTo-AicAllowList', 'Format-AicAllow', 'Test-AicIsRouter', 'Get-AicShareWarnings', 'ConvertTo-AicMountName', 'Get-AicLatestVersion', 'ConvertFrom-AicVersionText', 'ConvertTo-AicDesktopSize', 'Get-AicDesktopPixels', 'Get-AicLanSshInfo', 'Get-AicLanSshDefaultPort', 'Get-AicLanPortsInfo', 'Test-AicLanPorts', 'Get-AicLanAddress', 'Set-AicLanNetworkPrivate', 'Register-AicLogSink', 'Unregister-AicLogSink', 'Show-AiCage')
 }
 $AicModuleText = $AicModuleBlock.ToString()
 $AicLoader = 'New-Module -Name AiCage -ArgumentList $AicToolRoot -ScriptBlock ([scriptblock]::Create($AicModuleText)) | Import-Module -Force'
@@ -4566,6 +4878,15 @@ $settingsXaml = @'
     <Style TargetType="TextBlock" x:Key="Risk" BasedOn="{StaticResource Hint}">
       <Setter Property="Foreground" Value="#9A6700"/>
     </Style>
+    <!-- Next to a closed section: what is set in it, two lines at most (all of it in the tooltip). -->
+    <Style TargetType="TextBlock" x:Key="Summary">
+      <Setter Property="Foreground" Value="#6B7280"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+      <Setter Property="LineHeight" Value="18"/>
+      <Setter Property="LineStackingStrategy" Value="BlockLineHeight"/>
+      <Setter Property="MaxHeight" Value="36"/>
+    </Style>
     <BooleanToVisibilityConverter x:Key="B2V"/>
   </Window.Resources>
   <!-- Buttons stay visible; the rest scrolls when the window would be taller than the screen. -->
@@ -4607,15 +4928,40 @@ $settingsXaml = @'
           </StackPanel>
           <TextBlock Grid.Row="4" Style="{StaticResource Label}" Text="Startup"/>
           <CheckBox Grid.Row="4" Grid.Column="1" x:Name="AutoBox" Content="Start automatically with Windows" VerticalAlignment="Center"/>
-          <TextBlock Grid.Row="6" Style="{StaticResource Label}" Text="Network" VerticalAlignment="Top"/>
-          <StackPanel Grid.Row="6" Grid.Column="1">
+          <Expander Grid.Row="6" Grid.ColumnSpan="2" x:Name="NetSection">
+            <Expander.Header>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="126"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Network"/>
+                <TextBlock Grid.Column="1" x:Name="NetSummary" Style="{StaticResource Summary}"/>
+              </Grid>
+            </Expander.Header>
+          <StackPanel Margin="150,6,0,4">
             <RadioButton x:Name="StrictBox" GroupName="Iso" Content="Strict (recommended): internet only"/>
             <RadioButton x:Name="OpenBox" GroupName="Iso" Content="Open: may also reach the local network" Margin="0,4,0,0"/>
             <TextBlock Style="{StaticResource Risk}" Visibility="{Binding IsChecked, ElementName=OpenBox, Converter={StaticResource B2V}}"
                        Text="Risk: the AI can then reach your router, printers, NAS, smart devices and other computers - and the office network when you are there."/>
+            <TextBlock Text="May also connect to" Margin="0,8,0,3"/>
+            <TextBox x:Name="AllowBox" Padding="4,3" AcceptsReturn="True" MinLines="2" MaxLines="6" VerticalScrollBarVisibility="Auto"/>
+            <TextBlock x:Name="AllowHint" Style="{StaticResource Hint}"/>
+            <TextBlock x:Name="AllowRisk" Style="{StaticResource Risk}" Foreground="#C62828" Visibility="Collapsed" Text="Risk: the AI can use everything these ports offer - guess passwords, attack old software - and once it is logged in on another computer or VM, it can do and reach whatever that login can."/>
           </StackPanel>
-          <TextBlock Grid.Row="8" Style="{StaticResource Label}" Text="Shared folders" VerticalAlignment="Top" Margin="0,4,10,0"/>
-          <StackPanel Grid.Row="8" Grid.Column="1">
+          </Expander>
+          <Expander Grid.Row="8" Grid.ColumnSpan="2" x:Name="ShareSection">
+            <Expander.Header>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="126"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Shared folders"/>
+                <TextBlock Grid.Column="1" x:Name="ShareSummary" Style="{StaticResource Summary}"/>
+              </Grid>
+            </Expander.Header>
+          <StackPanel Margin="150,6,0,4">
             <CheckBox x:Name="ShareBox" Margin="0,4,0,6"><TextBlock Text="Share folders of this laptop with the VM" TextWrapping="Wrap"/></CheckBox>
             <StackPanel IsEnabled="{Binding IsChecked, ElementName=ShareBox}">
               <StackPanel x:Name="ShareRows"/>
@@ -4627,8 +4973,19 @@ $settingsXaml = @'
             <TextBlock x:Name="NoShareHint" Style="{StaticResource Hint}" Visibility="Collapsed"
                        Text="No shared folder: the VM sees no file of this laptop and cannot reach its file sharing at all. Adding one needs the VM running."/>
           </StackPanel>
-          <TextBlock Grid.Row="10" Style="{StaticResource Label}" Text="Ports" VerticalAlignment="Top" Margin="0,4,10,0"/>
-          <StackPanel Grid.Row="10" Grid.Column="1">
+          </Expander>
+          <Expander Grid.Row="10" Grid.ColumnSpan="2" x:Name="PortsSection">
+            <Expander.Header>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="126"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Ports"/>
+                <TextBlock Grid.Column="1" x:Name="PortsSummary" Style="{StaticResource Summary}"/>
+              </Grid>
+            </Expander.Header>
+          <StackPanel Margin="150,6,0,4">
             <Grid>
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
@@ -4651,6 +5008,7 @@ $settingsXaml = @'
             <TextBlock Style="{StaticResource Risk}" Text="Risk: a page from the VM on localhost gets the cookies of your other local apps. To just look at a page, open http://&lt;VM address&gt;:&lt;port&gt; instead."/>
             <TextBlock x:Name="NetPortsRisk" Style="{StaticResource Risk}" Foreground="#C62828" Visibility="Collapsed" Text="Risk: anyone on your network can open the network ports, and the AI controls what answers there - e.g. a page that asks for a password. Only on networks Windows calls Private or Domain; the VM still cannot open connections into your network."/>
           </StackPanel>
+          </Expander>
         </Grid>
         <Expander Header="Advanced" Margin="0,14,0,0">
           <Grid Margin="0,8,0,0">
@@ -4926,7 +5284,7 @@ function Update-VmList {
         try { $vms = @(Get-AicVm) } catch { }
     }
     $sig = ($vms | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}|{10}|{11}|{12}|{13}|{14}' -f $_.Name, $_.State, $_.Status, $_.MemoryMB, $_.MemoryMinMB, $_.MemoryMaxMB, $_.Cpu, $_.AutoStart, $_.Isolation, (Get-ShareSignature $_.Shares), $_.SharedReadOnly,
-        (Get-VmHealth $_), ($_.Ports -join ','), ($_.Tools -join ','), "$($_.Sound)$($_.Clipboard)$($_.DesktopSize)$($_.LanSshPort)$($_.LanPorts -join ',')$($_.LanPortList -join ',')" }) -join ';'
+        (Get-VmHealth $_), ($_.Ports -join ','), ($_.Tools -join ','), "$($_.Sound)$($_.Clipboard)$($_.DesktopSize)$($_.LanSshPort)$($_.LanPorts -join ',')$($_.LanPortList -join ',')$($_.AllowHosts -join ',')" }) -join ';'
     if ($sig -eq $script:VmSignature) { Update-Buttons; return }
     $script:VmSignature = $sig
     $selected = Get-SelectedVm
@@ -5066,6 +5424,17 @@ function Confirm-LanPorts([string]$Name, [string[]]$Ports) {
     # Opens ports of the VM to the other computers of the network: ask once more.
     $msg = "Let other computers on your network open port $($Ports -join ', ') of '$Name'?`n`nAnyone on the network this laptop is on - at home, in the office - can then open http://$($env:COMPUTERNAME.ToLower()):$($Ports[0]). What answers there is up to the VM, and the AI in it is root: it could show a fake login page, for instance.`n`nWindows opens the ports only on networks it calls Private or Domain, not on Public ones (cafe, hotel). The VM still cannot reach your network on its own. Untick 'Also my network' (Settings - Ports) when you no longer need them."
     return [System.Windows.MessageBox]::Show($msg, 'Terrarium - ports to the network', 'YesNo', 'Warning') -eq 'Yes'
+}
+
+function Confirm-AllowHosts([string]$Name, $Entries) {
+    # A hole in Strict: show exactly which address and ports.
+    $list = @($Entries | ForEach-Object {
+        $ports = if (@($_.Ports) -contains '*') { 'ALL TCP ports' } else { "port $(@($_.Ports) -join ', ')" }
+        if ($_.Kind -eq 'Vm') { "- the VM $($_.Name): $ports" }
+        else { "- $(if ($_.Name -eq $_.Ip) { $_.Ip } else { "$($_.Name), address $($_.Ip)" }): $ports$(if (Test-AicIsRouter $_.Ip) { '  - THIS IS YOUR ROUTER' })" }
+    }) -join "`n"
+    $msg = "Let '$Name' connect to:`n`n$list`n`nThe AI can then use everything these ports offer. With a login there - SSH, for instance - it can do whatever that login can, and reach whatever that computer or VM reaches.`n`nThe rule is for the address: on another network, or when the router hands the address to another device, that device is opened. Everything else stays as it is."
+    return [System.Windows.MessageBox]::Show($msg, 'Terrarium - allowed computers', 'YesNo', 'Warning') -eq 'Yes'
 }
 
 function Update-NetPortsPanel($k) {
@@ -5220,6 +5589,7 @@ function Get-VmRisks($Vm) {
     # Settings beyond the safe defaults, for the Risks column (SECURITY.md explains each).
     $r = @()
     if ($Vm.Isolation -eq 'Open') { $r += 'open network' }
+    if (@($Vm.AllowHosts).Count) { $r += "may reach $(@($Vm.AllowHosts | ForEach-Object { $w, $q = $_ -split ': ', 2; "$($w.Split('=')[0]) ($q)" }) -join ', ')" }
     if (@($Vm.Ports).Count) { $r += 'localhost ports' }
     if ($Vm.Sound) { $r += 'sound' }
     if ($Vm.Clipboard) { $r += 'clipboard' }
@@ -5368,6 +5738,41 @@ New-AicVm @p | Out-Null
 # Settings dialog
 # ---------------------------------------------------------------------------------------------
 
+function Update-SettingsSummary($k) {
+    # One or two lines next to each closed section: what the boxes say now, applied or not.
+    # Red: open to the network, or a warning that is only visible inside the section.
+    $allow = @($k.AllowBox.Text -split '[\r\n;]+' | ForEach-Object { ($_ -replace '=[^:]*', '').Trim() } | Where-Object { $_ }) -join '; '
+    $open = [bool]$k.OpenBox.IsChecked
+    $net = if ($open) { 'Open: internet and the local network' } else { 'Strict: internet only' }
+    if ($allow) { $net = if ($open) { "$net`nAlso $allow" } else { "Strict: internet, and only this besides it:`n$allow" } }
+
+    $rows = @(if ($k.ShareBox.IsChecked) { $k.Rows | ForEach-Object { "~/$($_.RowName.Text.Trim()) = $($_.RowFolder.Text.Trim())$(if ($_.RowReadOnly.IsChecked) { ' (read-only)' })" } })
+    $share = if (-not $rows.Count) { 'None' } elseif ($rows.Count -le 2) { $rows -join "`n" } else { "$($rows[0])`nand $($rows.Count - 1) more" }
+    $shareBad = "$($k.FolderWarn.Visibility)" -eq 'Visible'
+
+    $ports = @()
+    if ($k.PortsBox.Text.Trim()) { $ports += "Only this laptop: $($k.PortsBox.Text.Trim())" }
+    $lan = [bool]$k.NetPortsBox.IsChecked
+    $lanBad = $lan -and "$($k.NetWarn.Visibility)" -eq 'Visible'
+    if ($lan) { $ports += "Also my network: $($k.NetPortsText.Text.Trim())$(if ($lanBad) { ' - blocked now, the network is Public' })" }
+    $portText = if ($ports.Count) { $ports -join "`n" } else { 'None' }
+
+    foreach ($x in @(@('Net', $net, $open), @('Share', $share, $shareBad), @('Ports', $portText, $lanBad))) {
+        $t = $k["$($x[0])Summary"]
+        $t.Text = $x[1]
+        $t.ToolTip = $x[1]
+        $t.Foreground = New-Brush $(if ($x[2]) { '#C62828' } else { '#6B7280' })
+        $t.Visibility = if ($k["$($x[0])Section"].IsExpanded) { 'Collapsed' } else { 'Visible' }
+    }
+}
+
+function Show-SettingsError($k, [string]$Text, [string]$Section) {
+    # The section with the mistake opens, so that it can be seen and corrected.
+    if ($Section) { $k["${Section}Section"].IsExpanded = $true }
+    $k.ErrorText.Text = $Text
+    $k.ErrorText.Visibility = 'Visible'
+}
+
 function Show-SettingsDialog($Raw) {
     $d = New-Window $settingsXaml
     $d.Owner = $win
@@ -5376,7 +5781,8 @@ function Show-SettingsDialog($Raw) {
     foreach ($n in 'TitleText', 'MinMemBox', 'MaxMemBox', 'CpuBox', 'CpuHint', 'AutoBox', 'StrictBox', 'OpenBox', 'ShareRows', 'BtnAddShare',
         'FolderHint', 'PortsBox', 'ToolDocker', 'ToolClaudeCode', 'ToolCodex', 'ToolDesktop', 'SoundBox', 'ClipBox', 'ToolHint', 'LocHomeBox', 'LocProgramBox', 'ErrorText', 'BtnOk', 'BtnCancel',
         'ShareBox', 'FolderWarn', 'NoShareHint', 'DesktopSizeBox', 'DesktopSizeHint', 'LanBox', 'LanPanel', 'LanPortBox', 'LanHint', 'LanOffHint', 'LanNetWarn', 'LanPrivateBtn',
-        'NetPortsBox', 'NetPortsText', 'NetPortsHint', 'NetPortsRisk', 'NetWarn', 'NetPrivateBtn') { $c[$n] = $d.FindName($n) }
+        'NetPortsBox', 'NetPortsText', 'NetPortsHint', 'NetPortsRisk', 'NetWarn', 'NetPrivateBtn', 'AllowBox', 'AllowHint', 'AllowRisk',
+        'NetSection', 'NetSummary', 'ShareSection', 'ShareSummary', 'PortsSection', 'PortsSummary') { $c[$n] = $d.FindName($n) }
     $script:Dlg = $c
     $c.TitleText.Text = "Settings of $($Raw.Name)"
     Set-Combo $c.MinMemBox @(512, 1024, 2048, 4096) $Raw.MemoryMinMB
@@ -5385,6 +5791,14 @@ function Show-SettingsDialog($Raw) {
     if ($Raw.State -ne 'Off') { $c.CpuBox.IsEnabled = $false; $c.CpuHint.Visibility = 'Visible' }
     $c.AutoBox.IsChecked = [bool]$Raw.AutoStart
     if ($Raw.Isolation -eq 'Open') { $c.OpenBox.IsChecked = $true } else { $c.StrictBox.IsChecked = $true }
+    # Single computers and VMs this VM may connect to, one per line.
+    $c.AllowOld = @($Raw.AllowHosts | Where-Object { $_ }) -join "`r`n"
+    $c.AllowBox.Text = $c.AllowOld
+    $otherVms = @($script:VmItems | Where-Object { $_.Name -ne $Raw.Name } | ForEach-Object { $_.Name })
+    $c.AllowHint.Text = "One computer of your network or another VM per line, with its TCP ports: mypc.local: 22, 8080 - or an address, 192.168.1.50: 22. The rest stays blocked, and nothing gets a way back into this VM. Terrarium looks a name up when you click Apply and keeps that address (name=address: ports)." +
+        $(if ($otherVms.Count) { " Your other VMs: $($otherVms -join ', '), e.g. $($otherVms[0]): 22." } else { '' })
+    $c.AllowRisk.Visibility = if ($c.AllowOld) { 'Visible' } else { 'Collapsed' }
+    $c.AllowBox.Add_TextChanged({ $k = $script:Dlg; $k.AllowRisk.Visibility = if ($k.AllowBox.Text.Trim()) { 'Visible' } else { 'Collapsed' } })
     $c.Rows = New-Object System.Collections.ArrayList
     $c.OldShares = @($Raw.Shares | Where-Object { $_ })
     $c.HasShare = [bool]$c.OldShares.Count
@@ -5493,10 +5907,16 @@ function Show-SettingsDialog($Raw) {
     }
     Update-LanNetWarning $c
 
+    foreach ($n in 'NetSection', 'ShareSection', 'PortsSection') {
+        $c[$n].Add_Expanded({ Update-SettingsSummary $script:Dlg })
+        $c[$n].Add_Collapsed({ Update-SettingsSummary $script:Dlg })
+    }
+    Update-SettingsSummary $c
+
     $c.BtnOk.Add_Click({
         $k = $script:Dlg; $r = $k.Raw
         $ports = $null
-        try { $ports = @(ConvertTo-AicPortList $k.PortsBox.Text) } catch { $k.ErrorText.Text = $_.Exception.Message; $k.ErrorText.Visibility = 'Visible'; return }
+        try { $ports = @(ConvertTo-AicPortList $k.PortsBox.Text) } catch { Show-SettingsError $k $_.Exception.Message 'Ports'; return }
         $min = Get-IntOrNull $k.MinMemBox.Text; $max = Get-IntOrNull $k.MaxMemBox.Text
         if (-not $min -or -not $max -or $min -gt $max -or $min -lt 128) {
             $k.ErrorText.Text = 'Memory: numbers in MB, "at least" not more than "at most".'; $k.ErrorText.Visibility = 'Visible'; return
@@ -5511,11 +5931,23 @@ function Show-SettingsDialog($Raw) {
             if ($iso -eq 'Open' -and -not (Confirm-OpenNetwork $r.Name)) { return }
             $p.Isolation = $iso
         }
+        if ($k.AllowBox.Text.Trim() -ne $k.AllowOld) {
+            # Looked up here, so that the question shows the address that is really opened.
+            $k.Window.Cursor = [System.Windows.Input.Cursors]::Wait
+            try { $allow = @(ConvertTo-AicAllowList -Name $r.Name -Items $k.AllowBox.Text) }
+            catch { Show-SettingsError $k "May also connect to: $($_.Exception.Message)" 'Net'; return }
+            finally { $k.Window.Cursor = $null }
+            $allowText = @($allow | ForEach-Object { Format-AicAllow $_ })
+            $old = @($k.AllowOld -split "`r`n" | Where-Object { $_ })
+            $added = @($allow | Where-Object { $old -notcontains (Format-AicAllow $_) })
+            if ($added.Count -and -not (Confirm-AllowHosts $r.Name $added)) { return }
+            if (($allowText -join "`r`n") -ne $k.AllowOld) { $p.AllowHosts = $allowText }
+        }
         if (-not $k.ShareBox.IsChecked) {
             if ($k.HasShare) { $p.NoSharedFolder = $true }
         } else {
             $items = Get-ShareRowItems $k
-            if ($items -is [string]) { $k.ErrorText.Text = $items; $k.ErrorText.Visibility = 'Visible'; return }
+            if ($items -is [string]) { Show-SettingsError $k $items 'Share'; return }
             if ((Get-ShareSignature $items) -ne (Get-ShareSignature $k.OldShares)) {
                 $newFolders = @($items | Where-Object { $f = $_.Folder; -not @($k.OldShares | Where-Object { $_.Folder -ieq $f }).Count } | ForEach-Object { $_.Folder })
                 if (-not (Confirm-ShareFolders $k $newFolders)) { return }
@@ -5542,9 +5974,9 @@ function Show-SettingsDialog($Raw) {
             if (-not $lanPort -or $lanPort -lt 1 -or $lanPort -gt 65535) { $k.ErrorText.Text = 'SSH from the network: the laptop port is a number from 1 to 65535.'; $k.ErrorText.Visibility = 'Visible'; return }
         }
         $netList = $null
-        try { $netList = @(ConvertTo-AicPortList $k.NetPortsText.Text) } catch { $k.ErrorText.Text = "Ports, also my network: $($_.Exception.Message)"; $k.ErrorText.Visibility = 'Visible'; return }
+        try { $netList = @(ConvertTo-AicPortList $k.NetPortsText.Text) } catch { Show-SettingsError $k "Ports, also my network: $($_.Exception.Message)" 'Ports'; return }
         $netOn = [bool]$k.NetPortsBox.IsChecked
-        if ($netOn -and -not $netList.Count) { $k.ErrorText.Text = "Ports: type the ports for 'Also my network', e.g. 4200, 8083 - or untick it."; $k.ErrorText.Visibility = 'Visible'; return }
+        if ($netOn -and -not $netList.Count) { Show-SettingsError $k "Ports: type the ports for 'Also my network', e.g. 4200, 8083 - or untick it." 'Ports'; return }
         $both = @($netList | ForEach-Object { $_.Split(':')[0] } | Where-Object { $netOn -and @($ports | ForEach-Object { $_.Split(':')[0] }) -contains $_ })
         if ($both.Count) {
             # The same laptop port cannot listen twice; the network forward serves localhost as well.
@@ -5555,7 +5987,7 @@ function Show-SettingsDialog($Raw) {
             if (($ports -join ',') -ne (@($r.Ports) -join ',')) { $p.Ports = $ports } else { $p.Remove('Ports') }
         }
         if ($lanPort -and $netOn -and @($netList | ForEach-Object { $_.Split(':')[0] }) -contains "$lanPort") {
-            $k.ErrorText.Text = "Laptop port $lanPort is the network SSH port (Advanced) and in 'Also my network': choose another one."; $k.ErrorText.Visibility = 'Visible'; return
+            Show-SettingsError $k "Laptop port $lanPort is the network SSH port (Advanced) and in 'Also my network': choose another one." 'Ports'; return
         }
         if (($netList -join ',') -ne (@($k.NetOldList) -join ',')) { $p.LanPorts = $netList }
         if ($netOn -ne $k.NetWasOn -or $p.ContainsKey('LanPorts')) { $p.LanPortsOn = $netOn }

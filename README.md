@@ -21,7 +21,10 @@ https://github.com/user-attachments/assets/685b9f1e-c72f-44c1-a829-ee322638b12d
 Full quality: [terrarium-intro.mp4](https://github.com/parvuselephantus/Terrarium/releases/download/v1.3.0/terrarium-intro.mp4)
 ([1.3.0 release](https://github.com/parvuselephantus/Terrarium/releases/tag/v1.3.0)).*
 
-Version 1.3.0 - new: [ports for your home network](#also-my-network): other computers at home open
+Version 1.4.0 - new: a *Strict* VM can reach [one computer or another VM](#one-computer-or-another-vm),
+only on the ports you list, while the rest of your network stays blocked. In *Settings*, *Network*,
+*Shared folders* and *Ports* are now closed sections with a short summary; click one to open it.
+1.3.0 added [ports for your home network](#also-my-network): other computers at home open
 a web app in the VM as `http://<laptop>:4200` (off by default; Terrarium sets it up, checks it and
 switches it off again: *Settings* - *Ports* - *Also my network*).
 1.2.0 added [several shared folders](#several-shared-folders) per VM, each with its own
@@ -41,6 +44,7 @@ safe what you *do* with the AI's files on Windows, or protect secrets you give t
 | Shared folder, writable | on | **High** | What the AI writes can run on Windows when you open or use it (scripts, shortcuts, git hooks, IDE tasks). Tick *read-only* when it only needs to read, or share no folder at all. |
 | What you share | your choice | **High** | Terrarium warns (in red, and asks again) when the folder contains Terrarium itself, is synced to the cloud, is a whole Documents/Desktop/Downloads, or holds keys and `.env` files. |
 | Network *Open* | off | **High** | The AI reaches your router, NAS, printers, other PCs, the office network. Terrarium asks before switching. |
+| May also connect to | none | **High** | The AI can use everything the allowed ports of that computer or VM offer; with a login there, it can do whatever that login can. The rest of the network stays blocked. |
 | SSH from the network | off | **Medium** | Anyone on your home or office network can try the VM's password. Only on networks Windows calls *Private*. Change the default password `ai` (`passwd` in the VM). |
 | Ports - Also my network | off | **Medium** | Anyone on your home or office network can open those ports, and the AI controls what answers. Only on networks Windows calls *Private*. |
 | Ports - Only this laptop | none | **Medium** | `localhost` pages from the VM share cookies with your other local apps. To just look, open `http://<VM address>:<port>`. |
@@ -195,6 +199,43 @@ answers connections made to it. The risks are in [SECURITY.md](SECURITY.md#ssh-f
 anyone on the network can try the password, and the AI is root, so it controls what answers on
 that port. Turn it off when you no longer need it. The **Risks** column shows it as
 *SSH from network*.
+
+## One computer or another VM
+
+*Strict* blocks your whole network and the other VMs. When a VM needs just one of them, leave it
+*Strict* and list that one in **Settings** - *Network* - *May also connect to*, one per line with
+its TCP ports:
+
+```
+mypc.local: 22, 8080          a computer at home, by name
+192.168.1.50: 22               the same by address
+nas=192.168.1.60: 445          a name of your choice for an address
+agent2: 22                     another Terrarium VM
+agent2: *                      all its TCP ports
+```
+
+or on the command line (the whole list each time; `@()` removes it):
+
+```
+Set-AicVm agent1 -AllowHosts 'mypc.local: 22, 8080', 'agent2: 22'
+```
+
+- **Only these ports, only this direction.** `agent2` cannot connect back to `agent1` unless its own
+  list says so. Ping and UDP stay blocked - test with `ssh` or `curl`, not `ping`.
+- **Names are looked up once, by Windows,** when you click Apply (the VM cannot see `.local` names).
+  Terrarium shows the address, keeps it (`mypc.local=192.168.1.50: 22`) and writes the name into the
+  VM's `/etc/hosts`, so `ssh me@mypc.local` works there. If the VM is off, the name is written
+  later, at the latest by *Test and secure*.
+- **Give that computer a fixed address** in your router (DHCP reservation). If its address changes,
+  the VM no longer reaches it; *Test and secure* says so. Take the `=192.168.1.50` part out of the
+  line and click Apply to look it up again.
+- The other computer sees the connection coming from this laptop. Its own firewall must let it in.
+- A connection that is silent for an hour is dropped; for SSH, set `ServerAliveInterval 60`.
+- The laptop itself cannot be listed. Links between VMs also work when one of them is *Open*.
+
+*Test and secure* reports whether each allowed port answers, and that ping to that computer is
+still blocked. The **Risks** column shows *may reach mypc.local (22, 8080)*; the risks are in
+[SECURITY.md](SECURITY.md#allowed-computers-and-vms).
 
 ## Several shared folders
 

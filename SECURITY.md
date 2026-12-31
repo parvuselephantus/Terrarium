@@ -32,11 +32,11 @@ What Terrarium protects **from** the VM:
 |---|---|
 | Your files outside the shared folder | Yes - the VM has no path to them |
 | Services on the laptop (RPC, NetBIOS, Remote Desktop, WinRM, anything listening) | Yes - firewall; only the shared folder's port 445 is open, and not even that without a shared folder |
-| Your home / office / cowork network (router, NAS, printers, other PCs) | Yes in *Strict* mode, **no** in *Open* mode |
+| Your home / office / cowork network (router, NAS, printers, other PCs) | Yes in *Strict* mode, except the computers and ports you list in *May also connect to*; **no** in *Open* mode |
 | Logins into the VM from other computers | Not possible, unless you turn on *SSH from the network* |
 | Company networks behind a split-tunnel VPN | Yes in *Strict* mode, once Terrarium has seen the VPN's routes |
 | The laptop's name, domain and Windows build | Yes - not passed to the VM |
-| Other VMs (Terrarium or not) | Yes - Hyper-V filter on the VM's network port |
+| Other VMs (Terrarium or not) | Yes in *Strict* mode - Hyper-V filter on the VM's network port, except the VMs and ports you list in *May also connect to* |
 | Your GitHub / cloud logins on Windows | Yes - they never enter the VM |
 | The shared folder (if you share one) | **No** - the AI can read it, and change it unless it is read-only |
 | Secrets you put into the VM (API keys, tokens, `claude` / `codex` logins) | **No** - the AI can read and send them |
@@ -80,7 +80,10 @@ Layer by layer:
    route to (split-tunnel VPNs, an office LAN on public addresses), plus `BlockRanges` from
    `config.json`. The rules live on the host: root in the VM cannot change them. They follow the
    laptop's routes at start, *Check again*, *Start* and *Test and secure*. DHCP guard and router
-   guard are on, so a VM cannot pose as a router or DHCP server.
+   guard are on, so a VM cannot pose as a router or DHCP server. Computers and VMs you allow
+   (*May also connect to*) are left out of those ranges and get extended port ACLs instead: deny
+   everything, allow the listed TCP ports, stateful, one direction. If these cannot be set, the
+   address stays denied.
 4. **Windows Firewall.** Two block rules (block always wins over allow) close every TCP port
    except 445, and all UDP, to the VM subnet. A per-VM allow rule opens TCP 445 from that VM's
    address to the laptop's VM-switch address only.
@@ -126,6 +129,7 @@ an attacker. **Info** - worth knowing, no action needed.
 | 2 | [What you choose to share](#what-you-share) | your choice | **High** | Anything in the folder can be read and uploaded; Terrarium warns about risky folders |
 | 3 | [Secrets inside the VM](#secrets-inside-the-vm) | - | **High** | API keys and logins in the VM belong to the AI too |
 | 4 | [Open network](#open-network) | off | **High** | The AI reaches your LAN: router, NAS, printers, other PCs |
+| 4a | [Allowed computers and VMs](#allowed-computers-and-vms) | none | **High** | The AI can use what the listed ports offer, and whatever a login there reaches |
 | 5 | [Ports to this laptop](#ports-to-this-laptop) | none | **Medium** | `localhost` pages from the VM share cookies with your local apps |
 | 6 | [SSH from the network](#ssh-from-the-network) | off | **Medium** | Anyone on your network can try the VM's password; the AI controls what answers |
 | 7 | [Ports to the network](#ports-to-the-network) | off | **Medium** | Anyone on your network can open those ports; the AI controls what answers |
@@ -235,6 +239,33 @@ not depend on this setting).
 Use *Open* only when the VM really needs a local device, preferably on a network with nothing to
 protect, and switch back to *Strict* afterwards. Terrarium asks for confirmation before switching
 to *Open*.
+
+### Allowed computers and VMs
+
+**High**, for what you list - but far less than *Open*. *May also connect to* (Settings -
+*Network*, per VM; or `Set-AicVm -AllowHosts`) lets a *Strict* VM open TCP connections to single
+computers of your network or to other Terrarium VMs, on the ports you list. Everything else stays
+blocked, including the other ports of the same computer, UDP and ping.
+
+What it adds:
+
+- **What the port offers, the AI has.** It can guess passwords and attack old software there.
+- **A login is a bridge.** With SSH on an allowed computer the AI can do whatever that account
+  can, and reach whatever **that computer** reaches: your whole home network, usually. Terrarium's
+  filter does not apply there. Use a separate account without `sudo` / administrator rights, a key
+  only for this VM, and that computer's own firewall if the AI must not get further.
+- **VMs in a chain.** If A may reach B, and B may reach a computer or has a shared folder, a login
+  from A to B gets A there too.
+- **The rule is for an address, not for a computer.** If the router gives the address to another
+  device, or the laptop is on another network that uses the same addresses, that device is opened
+  on these ports. Reserve the address in your router; remove the entry when you no longer need it.
+- **Names are not proof.** A `.local` name (mDNS) can be answered by any device on the network. So
+  Terrarium looks a name up only when you change the list, shows the address before it opens
+  anything, and never follows a changed name by itself: *Test and secure* only warns.
+
+The laptop itself cannot be allowed, and Terrarium asks once more - and says so when the address is
+your router's. *Remove* deletes the links from and to a VM, so its address opens nothing for a
+later one.
 
 ### Ports to this laptop
 
@@ -448,7 +479,7 @@ Before you start an agent:
 - [ ] A shared folder only if needed; a dedicated project folder - nothing private, no synced
       cloud folder. No red warnings under it.
 - [ ] *Read-only* if the AI only needs to read.
-- [ ] Network is **Strict**.
+- [ ] Network is **Strict**; *May also connect to* lists only what the task needs.
 - [ ] Only the ports you need; open pages at `http://<VM address>:<port>` when you just look.
 - [ ] API keys / tokens in the VM are separate, limited and revocable.
 - [ ] Sound off, clipboard off, SSH from the network and ports to the network off, unless you

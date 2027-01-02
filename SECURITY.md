@@ -24,7 +24,8 @@ Terrarium assumes the worst about what runs **inside** the VM:
 - The AI is **root** in its VM (passwordless `sudo` is the default, and the password is known).
 - It may be wrong, careless, or steered by someone else: a web page, a README, an issue or a
   package can carry instructions (*prompt injection*), and an installed package can be malware.
-- It has the **internet**. It can download anything and upload anything it can read.
+- It has the **internet** (unless the VM is *Isolated*). It can download anything and upload
+  anything it can read.
 
 What Terrarium protects **from** the VM:
 
@@ -32,11 +33,11 @@ What Terrarium protects **from** the VM:
 |---|---|
 | Your files outside the shared folder | Yes - the VM has no path to them |
 | Services on the laptop (RPC, NetBIOS, Remote Desktop, WinRM, anything listening) | Yes - firewall; only the shared folder's port 445 is open, and not even that without a shared folder |
-| Your home / office / cowork network (router, NAS, printers, other PCs) | Yes in *Strict* mode, except the computers and ports you list in *May also connect to*; **no** in *Open* mode |
+| Your home / office / cowork network (router, NAS, printers, other PCs) | Yes in *Strict* and *Isolated* mode, except the computers and ports you list in *May also connect to*; **no** in *Open* mode |
 | Logins into the VM from other computers | Not possible, unless you turn on *SSH from the network* |
-| Company networks behind a split-tunnel VPN | Yes in *Strict* mode, once Terrarium has seen the VPN's routes |
+| Company networks behind a split-tunnel VPN | Yes in *Strict* mode, once Terrarium has seen the VPN's routes; always in *Isolated* mode |
 | The laptop's name, domain and Windows build | Yes - not passed to the VM |
-| Other VMs (Terrarium or not) | Yes in *Strict* mode - Hyper-V filter on the VM's network port, except the VMs and ports you list in *May also connect to* |
+| Other VMs (Terrarium or not) | Yes in *Strict* mode - Hyper-V filter on the VM's network port; *Isolated* VMs see each other and no other VM. Except the VMs and ports you list in *May also connect to* |
 | Your GitHub / cloud logins on Windows | Yes - they never enter the VM |
 | The shared folder (if you share one) | **No** - the AI can read it, and change it unless it is read-only |
 | Secrets you put into the VM (API keys, tokens, `claude` / `codex` logins) | **No** - the AI can read and send them |
@@ -83,7 +84,9 @@ Layer by layer:
    guard are on, so a VM cannot pose as a router or DHCP server. Computers and VMs you allow
    (*May also connect to*) are left out of those ranges and get extended port ACLs instead: deny
    everything, allow the listed TCP ports, stateful, one direction. If these cannot be set, the
-   address stays denied.
+   address stays denied. In *Isolated* mode the same ACLs deny **every** IPv4 and IPv6 address except
+   the laptop's on the VM switch, the other Isolated VMs, and what you allow. When the filter is
+   brought up to date, new deny rules are added before old ones go, so there is no open moment.
 4. **Windows Firewall.** Two block rules (block always wins over allow) close every TCP port
    except 445, and all UDP, to the VM subnet. A per-VM allow rule opens TCP 445 from that VM's
    address to the laptop's VM-switch address only.
@@ -240,10 +243,20 @@ Use *Open* only when the VM really needs a local device, preferably on a network
 protect, and switch back to *Strict* afterwards. Terrarium asks for confirmation before switching
 to *Open*.
 
+### Isolated VMs
+
+*Isolated* removes the internet; it adds no risk compared to *Strict*, except one: **Isolated VMs
+are one group** and reach each other on all ports. Do not put two VMs that must not meet into it.
+
+What can still carry data out: a shared folder (the laptop's port 445 stays open to a VM that has
+one), ports and SSH opened to the network, the clipboard of the Desktop, and anything in *May also
+connect to* - a Strict VM listed there has the internet. While a new VM is being set up, and whenever
+you switch it to *Strict*, it has the internet too.
+
 ### Allowed computers and VMs
 
 **High**, for what you list - but far less than *Open*. *May also connect to* (Settings -
-*Network*, per VM; or `Set-AicVm -AllowHosts`) lets a *Strict* VM open TCP connections to single
+*Network*, per VM; or `Set-AicVm -AllowHosts`) lets a *Strict* or *Isolated* VM open TCP connections to single
 computers of your network or to other Terrarium VMs, on the ports you list. Everything else stays
 blocked, including the other ports of the same computer, UDP and ping.
 
@@ -479,7 +492,7 @@ Before you start an agent:
 - [ ] A shared folder only if needed; a dedicated project folder - nothing private, no synced
       cloud folder. No red warnings under it.
 - [ ] *Read-only* if the AI only needs to read.
-- [ ] Network is **Strict**; *May also connect to* lists only what the task needs.
+- [ ] Network is **Strict**, or **Isolated** if the task needs no internet; *May also connect to* lists only what the task needs.
 - [ ] Only the ports you need; open pages at `http://<VM address>:<port>` when you just look.
 - [ ] API keys / tokens in the VM are separate, limited and revocable.
 - [ ] Sound off, clipboard off, SSH from the network and ports to the network off, unless you

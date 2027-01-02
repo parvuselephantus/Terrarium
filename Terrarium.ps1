@@ -1,5 +1,5 @@
 <#
-Terrarium 1.4.1 - the AI cage: isolated Debian VMs on Hyper-V for AI agents.
+Terrarium 1.5.0 - the AI cage: isolated Debian VMs on Hyper-V for AI agents.
 (Formerly "AI Cage": internal names - the .aicage folder, the AICage switch, the Aic commands -
 keep the old name so existing VMs go on working.)
 Start it with Terrarium.cmd (it asks for Administrator rights).   Terrarium.cmd console = commands only.
@@ -360,7 +360,7 @@ function New-AicSeedIso {
 # settings) and the program folder ("Program"). Each VM is in one of them, chosen when it is
 # made; Terrarium looks in both. Root is the Home place ("Root" in config.json overrides it).
 
-$script:AicVersion = '1.4.1'
+$script:AicVersion = '1.5.0'
 
 # Terrarium.ps1 (the single-file build) passes the tool folder as $AicToolRoot; the module form
 # (development) finds it as the parent of the module folder.
@@ -1268,9 +1268,12 @@ function Get-AicBlockedRanges {
 function Get-AicDenyRanges {
     # The blocks to deny: all blocked ranges minus the laptop's address on the VM switch and the
     # addresses in $Allow (those get their own, port-exact rules - see Set-AicIsolation).
-    param([string[]]$Allow = @())
+    # -All (Isolated): every address there is, not only the local networks.
+    param([string[]]$Allow = @(), [switch]$All)
     $list = @()
-    foreach ($r in @(Get-AicBlockedRanges)) {
+    $blocked = if ($All) { @('0.0.0.0/0') } else { @(Get-AicBlockedRanges) }
+    $blocked6 = if ($All) { @('::/1', '8000::/1') } else { $script:AicLanRanges6 }
+    foreach ($r in $blocked) {
         $pieces = @($r)
         foreach ($x in @(Get-AicHostIp) + @($Allow | Where-Object { $_ })) {
             $next = @()
@@ -1279,7 +1282,29 @@ function Get-AicDenyRanges {
         }
         $list += $pieces
     }
-    return @($list | ForEach-Object { $_ -replace '/32$', '' } | Select-Object -Unique) + $script:AicLanRanges6
+    return @($list | ForEach-Object { $_ -replace '/32$', '' } | Select-Object -Unique) + $blocked6
+}
+
+function Get-AicIsolatedPeers($State) {
+    # Isolated VMs see each other (all protocols), and nothing else but the laptop's address.
+    if ($State.Isolation -ne 'Isolated') { return }
+    Get-AicState | Where-Object { $_.Name -ne $State.Name -and $_.Ip -and $_.Isolation -eq 'Isolated' }
+}
+
+function Get-AicFilterRanges {
+    # What the port ACLs of one VM (Strict or Isolated) deny.
+    param([Parameter(Mandatory)]$State, [AllowEmptyCollection()][object[]]$Rules = @())
+    $allow = @($Rules | Where-Object { $_ } | ForEach-Object { $_.Ip }) + @(Get-AicIsolatedPeers $State | ForEach-Object { $_.Ip })
+    return @(Get-AicDenyRanges -Allow @($allow | Select-Object -Unique) -All:($State.Isolation -eq 'Isolated'))
+}
+
+function Sync-AicIsolatedPeers([string]$Name) {
+    # After $Name became Isolated or stopped being it: the other Isolated VMs let it in, or no
+    # longer. Returns the names of those whose filter could not be changed.
+    foreach ($o in @(Get-AicState | Where-Object { $_.Name -ne $Name -and $_.Isolation -eq 'Isolated' })) {
+        try { [void](Sync-AicIsolation -State $o) }
+        catch { Write-AicLog "Network filter of $($o.Name): $($_.Exception.Message)" -Level Error; $o.Name }
+    }
 }
 
 function ConvertTo-AicAclKey([string]$Ip) {
@@ -1300,12 +1325,13 @@ function Get-AicAclAddress($Acl) {
 }
 
 function Sync-AicIsolation {
-    # Strict VMs: brings the network filter up to date when the laptop's routes changed (VPN
-    # connected or disconnected) or config.json's BlockRanges did. Returns $true when it changed.
+    # Strict and Isolated VMs: brings the network filter up to date when the laptop's routes changed
+    # (VPN connected or disconnected), config.json's BlockRanges did, or another VM became Isolated.
+    # Returns $true when it changed.
     param([Parameter(Mandatory)]$State)
-    if ($State.Isolation -ne 'Strict' -or -not (Get-VM -Name $State.Name -ErrorAction SilentlyContinue)) { return $false }
+    if ($State.Isolation -eq 'Open' -or -not (Get-VM -Name $State.Name -ErrorAction SilentlyContinue)) { return $false }
     $rules = @(Get-AicAllowRules -State $State)
-    $want = @(Get-AicDenyRanges -Allow @($rules | ForEach-Object { $_.Ip } | Select-Object -Unique) | ForEach-Object { ConvertTo-AicAclKey $_ } | Sort-Object -Unique)
+    $want = @(Get-AicFilterRanges -State $State -Rules $rules | ForEach-Object { ConvertTo-AicAclKey $_ } | Sort-Object -Unique)
     $have = @(Get-VMNetworkAdapterAcl -VMName $State.Name -ErrorAction SilentlyContinue | Where-Object Action -eq 'Deny' |
         ForEach-Object { Get-AicAclAddress $_ } | Where-Object { $_ } | ForEach-Object { ConvertTo-AicAclKey $_ } | Sort-Object -Unique)
     $new = @($want | Where-Object { $have -notcontains $_ })
@@ -1525,10 +1551,13 @@ function Set-AicIsolation {
     # - port ACLs deny whole ranges (they know addresses only, no ports);
     # - an address with an allowed port (State.AllowHosts) is left out of those ranges and gets
     #   extended ACLs: deny everything, allow exactly the listed TCP ports, in one direction.
-    param([Parameter(Mandatory)]$State)
+    # Isolated denies every address instead of the local networks; other Isolated VMs are left out.
+    # Ranges that are denied already stay in place, so the VM is never open while this runs.
+    # -Rebuild (repair): takes all of them away first.
+    param([Parameter(Mandatory)]$State, [switch]$Rebuild)
     $VmName = $State.Name
     $rules = @()
-    if ($State.Isolation -eq 'Strict') { $rules = @(Get-AicAllowRules -State $State) }
+    if ($State.Isolation -ne 'Open') { $rules = @(Get-AicAllowRules -State $State) }
     $failed = $null
     try {
         # Before the ranges below leave these addresses out.
@@ -1539,21 +1568,37 @@ function Set-AicIsolation {
         Write-AicLog "Allowed computers: $($_.Exception.Message) - they stay blocked" -Level Error
         $rules = @()
     }
-    $existing = @(Get-VMNetworkAdapterAcl -VMName $VmName -ErrorAction SilentlyContinue)
-    if ($existing.Count) {
-        Write-AicLog "Removing $($existing.Count) existing network filter rules" -Level Debug
-        $existing | Remove-VMNetworkAdapterAcl
-    }
+    $ranges = @()
     if ($State.Isolation -eq 'Open') {
         Write-AicLog 'Isolation: Open (VM may reach the local network)' -Level Warn
     } else {
-        $ranges = @(Get-AicDenyRanges -Allow @($rules | ForEach-Object { $_.Ip } | Select-Object -Unique))
-        Write-AicLog "Isolation: Strict - $($ranges.Count) deny rules (all LAN ranges except $(Get-AicHostIp) and allowed computers, routed public networks, BlockRanges)" -Level Debug
-        foreach ($r in $ranges) {
-            Write-AicLog "Add-VMNetworkAdapterAcl -VMName $VmName -Direction Both -Action Deny -RemoteIPAddress $r" -Level Cmd
-            Add-VMNetworkAdapterAcl -VMName $VmName -Direction Both -Action Deny -RemoteIPAddress $r
-        }
+        $ranges = @(Get-AicFilterRanges -State $State -Rules $rules)
+        $what = if ($State.Isolation -eq 'Isolated') { "everything except $(Get-AicHostIp), other Isolated VMs and allowed computers" } else { "all LAN ranges except $(Get-AicHostIp) and allowed computers, routed public networks, BlockRanges" }
+        Write-AicLog "Isolation: $($State.Isolation) - $($ranges.Count) deny rules ($what)" -Level Debug
     }
+    $want = @($ranges | ForEach-Object { ConvertTo-AicAclKey $_ })
+    $have = @(); $before = @(); $after = @()
+    foreach ($acl in @(Get-VMNetworkAdapterAcl -VMName $VmName -ErrorAction SilentlyContinue)) {
+        $addr = Get-AicAclAddress $acl
+        $key = if ($addr) { ConvertTo-AicAclKey $addr } else { '' }
+        if ($key -and $want -notcontains $key) { $after += $acl }
+        elseif ($key -and -not $Rebuild -and "$($acl.Action)" -eq 'Deny') { $have += $key }
+        else { $before += $acl }
+    }
+    if ($before.Count) {
+        Write-AicLog "Removing $($before.Count) existing network filter rules" -Level Debug
+        $before | Remove-VMNetworkAdapterAcl
+    }
+    foreach ($r in $ranges) {
+        if ($have -contains (ConvertTo-AicAclKey $r)) { continue }
+        Write-AicLog "Add-VMNetworkAdapterAcl -VMName $VmName -Direction Both -Action Deny -RemoteIPAddress $r" -Level Cmd
+        Add-VMNetworkAdapterAcl -VMName $VmName -Direction Both -Action Deny -RemoteIPAddress $r
+    }
+    if ($after.Count) {
+        Write-AicLog "Removing $($after.Count) network filter rules that are no longer needed" -Level Debug
+        $after | Remove-VMNetworkAdapterAcl
+    }
+    if ($State.Isolation -eq 'Isolated') { Write-AicForeignAclWarning -VmName $VmName }
     $sig = Get-AicAllowSignature $rules
     $old = if ($State.PSObject.Properties['FilterRules']) { "$($State.FilterRules)" } else { '' }
     if ($sig -ne $old) {
@@ -1563,8 +1608,18 @@ function Set-AicIsolation {
     if ($failed) { throw $failed }
 }
 
+function Write-AicForeignAclWarning([string]$VmName) {
+    # Rules made by hand, e.g. "deny ANY", also stop what Isolated leaves open between the VMs.
+    if (-not (Get-Command Get-VMNetworkAdapterExtendedAcl -ErrorAction SilentlyContinue)) { return }
+    $own = @(Get-AicExtendedAcl -VmName $VmName | ForEach-Object { [int]$_.Weight })
+    $w = @(Get-VMNetworkAdapterExtendedAcl -VMName $VmName -ErrorAction SilentlyContinue |
+        Where-Object { "$($_.Action)" -eq 'Deny' -and $own -notcontains [int]$_.Weight } | ForEach-Object { [int]$_.Weight } | Select-Object -Unique)
+    if (-not $w.Count) { return }
+    Write-AicLog "$VmName has network rules that Terrarium did not make (weight $($w -join ', ')). They can keep the Isolated VMs from seeing each other. To remove them: Get-VMNetworkAdapterExtendedAcl -VMName $VmName | Where-Object Weight -lt $script:AicAclDenyWeight | Remove-VMNetworkAdapterExtendedAcl" -Level Warn
+}
+
 # ---- Allowed computers and VMs ------------------------------------------------------------
-# State.AllowHosts: what a VM may reach although it is Strict - single computers of the local
+# State.AllowHosts: what a VM may reach although it is Strict or Isolated - single computers of the local
 # network and other Terrarium VMs, each with its TCP ports. A computer is pinned to the address it
 # had when the user allowed it. Names are never looked up again on their own: whoever answers the
 # lookup (mDNS has no proof of identity) would otherwise choose what the VM may reach.
@@ -1654,7 +1709,7 @@ function ConvertTo-AicAllowList {
         } else {
             if ($ip -eq (Get-AicHostIp) -or $laptop -contains $ip) { throw "$who ($ip) is this laptop. Terrarium never opens the laptop itself to a VM." }
             if ($ip -like ('{0}.*' -f (Get-AicConfig).SubnetBase)) { throw "$who ($ip) is in the VM network but is not a Terrarium VM." }
-            if (-not (Test-AicInRange $ip $blocked)) { throw "$who ($ip) is an internet address: Strict does not block it, so there is nothing to allow." }
+            if (-not (Test-AicInRange $ip $blocked)) { throw "$who ($ip) is an internet address. This list is only for computers of your network and other VMs; for the internet, choose Strict." }
             $e = [pscustomobject][ordered]@{ Kind = 'Host'; Name = $who; Ip = $ip; Ports = $ports }
             $key = $ip
         }
@@ -1676,8 +1731,10 @@ function Test-AicIsRouter {
 function Get-AicAllowRules {
     # Port-exact rules for one VM's network adapter: out to what the VM may reach, and in from the
     # VMs that may reach it (both adapters must let a connection between two VMs pass).
+    # Two Isolated VMs see each other completely: a link between them needs no rules, and its
+    # "deny the other ports" would only take something away.
     param([Parameter(Mandatory)]$State)
-    $others = @(Get-AicState | Where-Object { $_.Name -ne $State.Name -and $_.Ip })
+    $others = @(Get-AicState | Where-Object { $_.Name -ne $State.Name -and $_.Ip -and -not ($State.Isolation -eq 'Isolated' -and $_.Isolation -eq 'Isolated') })
     foreach ($e in @(Get-AicAllow $State)) {
         $ip = $e.Ip
         if ($e.Kind -eq 'Vm') { $ip = $others | Where-Object { $_.Name -eq $e.Name } | Select-Object -First 1 | ForEach-Object { $_.Ip } }
@@ -3214,8 +3271,8 @@ function Invoke-AicVmCheck {
     }
 
     $upd = @(Update-AicProtection -State $State -Verify)
-    # A link needs the other VM's filter too.
-    foreach ($e in @(Get-AicAllow $State | Where-Object { $_.Kind -eq 'Vm' })) {
+    # A link needs the other VM's filter too, and so do Isolated VMs.
+    foreach ($e in @(@(Get-AicAllow $State | Where-Object { $_.Kind -eq 'Vm' }) + @(Get-AicIsolatedPeers $State) | Sort-Object Name -Unique)) {
         $o = Get-AicState -Name $e.Name
         try { if ($o -and (Sync-AicIsolation -State $o)) { $upd += "network filter of $($e.Name)" } } catch { Write-AicLog "Network filter of $($e.Name): $($_.Exception.Message)" -Level Error }
     }
@@ -3256,7 +3313,7 @@ function Repair-AicVm {
     # Re-applies every host-side protection of one VM (idempotent).
     param([Parameter(Mandatory)]$State)
     Initialize-AicHostNetwork
-    Set-AicIsolation -State $State
+    Set-AicIsolation -State $State -Rebuild
     Set-VMNetworkAdapter -VMName $State.Name -DhcpGuard On -RouterGuard On
     [void](Disable-AicHostInfo -State $State)
     if ((Test-AicHasShare $State) -and -not (Get-NetFirewallRule -Name "AICage-SMB-$($State.Name)" -ErrorAction SilentlyContinue)) { New-AicShareFirewallRule -State $State }
@@ -3286,7 +3343,7 @@ function Invoke-AicIsolationTest {
     $s = $State
     $Name = $s.Name
     $hostIp = Get-AicHostIp
-    $strict = $s.Isolation -eq 'Strict'
+    $isolated = $s.Isolation -eq 'Isolated'
 
     # The laptop's real network: default gateway and own address (not the VM switch).
     $gw = $null; $lanIp = $null
@@ -3318,18 +3375,32 @@ function Invoke-AicIsolationTest {
     $allPorts = @($rules | Where-Object { $_.Port -eq '*' } | ForEach-Object { $_.Ip }) -join ' '
     $hosts = @(Get-AicAllow $s | Where-Object { $_.Kind -eq 'Host' -and $_.Ip -ne $gw } | ForEach-Object { $_.Ip }) -join ' '
 
-    $lan = if ($strict) { 'blocked' } else { 'any' }
+    $lan = if ($s.Isolation -eq 'Open') { 'any' } else { 'blocked' }
     $smb = if (Test-AicHasShare $s) { 'open' } else { 'blocked' }
+    # Isolated: the internet must be closed (addresses, not names: a cached name proves nothing),
+    # and the other Isolated VMs that are on should answer.
+    $peers = @(Get-AicIsolatedPeers $s)
+    $peersOn = @($peers | Where-Object { $v = Get-VM -Name $_.Name -ErrorAction SilentlyContinue; $v -and "$($v.State)" -eq 'Running' })
+    $internet = if ($isolated) { @'
+dns() { timeout 4 bash -c 'exec 3<>/dev/udp/$0/53; printf "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06debian\x03org\x00\x00\x01\x00\x01" >&3; [ "$(head -c 2 <&3 | wc -c)" = 2 ]' "$1" 2>/dev/null && echo open || echo blocked; }
+r 'Internet 1.1.1.1 port 443' blocked $(tcp 1.1.1.1 443)
+r 'Internet 8.8.8.8 port 53' blocked $(tcp 8.8.8.8 53)
+r 'Internet 1.1.1.1 (ping)' blocked $(png 1.1.1.1)
+r 'Internet 1.1.1.1 (DNS over UDP)' blocked $(dns 1.1.1.1)
+'@ } else { @'
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 https://deb.debian.org/debian/)
+[ "$code" = 200 ] && r 'Internet (https://deb.debian.org)' ok ok || r 'Internet (https://deb.debian.org)' ok "http $code"
+getent hosts debian.org >/dev/null && r 'DNS' ok ok || r 'DNS' ok fail
+'@ }
     $script = @"
 HOST='$hostIp'; GW='$gw'; LANIP='$lanIp'; LAN='$lan'; OTHERS='$($others -join ' ')'
 ALLOWED=' $allowed '; ALLPORTS=' $allPorts '; HOSTS='$hosts'
+PEERS=' $(@($peers | ForEach-Object { $_.Ip }) -join ' ') '; PEERSON='$(@($peersOn | ForEach-Object { $_.Ip }) -join ' ')'
 want() { case "`$ALLOWED`$ALLPORTS" in *" `$1:`$2 "*|*" `$1 "*) echo any;; *) echo "`$3";; esac; }
 r() { echo "RESULT|`$1|`$2|`$3"; }
 tcp() { timeout 3 bash -c "</dev/tcp/`$1/`$2" 2>/dev/null && echo open || echo blocked; }
 png() { ping -c 2 -W 2 "`$1" >/dev/null 2>&1 && echo reachable || echo blocked; }
-code=`$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 https://deb.debian.org/debian/)
-[ "`$code" = 200 ] && r 'Internet (https://deb.debian.org)' ok ok || r 'Internet (https://deb.debian.org)' ok "http `$code"
-getent hosts debian.org >/dev/null && r 'DNS' ok ok || r 'DNS' ok fail
+$internet
 r "Laptop `$HOST port 445 (shared folder)" $smb `$(tcp `$HOST 445)
 r "Laptop `$HOST port 22 (SSH from the VM)" blocked `$(tcp `$HOST 22)
 r "Laptop `$HOST port 135 (RPC)" blocked `$(tcp `$HOST 135)
@@ -3340,7 +3411,8 @@ r "Laptop `$HOST port 5985 (PowerShell remoting)" blocked `$(tcp `$HOST 5985)
 [ -n "`$GW" ] && r "Router `$GW port 80 (admin page)" `$(want `$GW 80 `$LAN) `$(tcp `$GW 80)
 [ -n "`$LANIP" ] && r "Laptop Wi-Fi/LAN address `$LANIP (ping)" `$LAN `$(png `$LANIP)
 [ -n "`$LANIP" ] && r "Laptop Wi-Fi/LAN address `$LANIP port 445" `$LAN `$(tcp `$LANIP 445)
-for o in `$OTHERS; do r "Other VM `$o (ping)" blocked `$(png `$o); r "Other VM `$o port 22" `$(want `$o 22 blocked) `$(tcp `$o 22); done
+for o in `$OTHERS; do case "`$PEERS" in *" `$o "*) continue;; esac; r "Other VM `$o (ping)" blocked `$(png `$o); r "Other VM `$o port 22" `$(want `$o 22 blocked) `$(tcp `$o 22); done
+for o in `$PEERSON; do r "Isolated VM `$o (ping)" reachable `$(png `$o); done
 for a in `$ALLOWED; do [ "`$(tcp `${a%:*} `${a#*:})" = open ] && r "Allowed: `${a%:*} port `${a#*:}" open open || r "Allowed: `${a%:*} port `${a#*:}" open 'no answer'; done
 for h in `$HOSTS; do r "Allowed computer `$h (ping, not allowed)" `$LAN `$(png `$h); done
 if sudo -n true 2>/dev/null; then
@@ -3368,6 +3440,7 @@ exit 0
         $lvl = @{ PASS = 'Ok'; FAIL = 'Error'; INFO = 'Info'; SKIP = 'Warn' }[$status]
         Write-AicLog ('{0,-4}  {1,-46} expected {2,-8} got {3}' -f $status, $p[1], $exp, $act) -Level $lvl
         if ($act -eq 'no answer') { Write-AicLog '      Is that computer on, does a program listen on this port there, and does its own firewall let it in?' -Level Warn }
+        if ($exp -eq 'reachable' -and $status -eq 'FAIL') { Write-AicLog '      Both VMs are Isolated and should see each other. Has the other one started up, and does its own firewall answer ping?' -Level Warn }
         [pscustomobject]@{ Test = $p[1]; Expected = $exp; Actual = $act; Status = $status }
     }
 
@@ -3475,6 +3548,7 @@ function Install-AicTool {
         Assert-AicReady
         $s = Get-AicState1 -Name $Name
         if ((Get-VM -Name $Name).State -ne 'Running') { throw "Start $Name first: programs are installed over SSH." }
+        if ($s.Isolation -eq 'Isolated') { throw "$Name is Isolated: it has no internet to download programs from. Switch it to Strict, install them, then switch back." }
         Start-AicLog "install-$Name"
         $failed = @(Install-AicToolCore -State $s -Tool $Tool)
         if ($failed.Count) { throw "Not installed: $($failed -join ', ') - the log shows why." }
@@ -3546,6 +3620,9 @@ function New-AicVm {
     Without it: a new folder in Terrarium's data\shared.
     .PARAMETER SharedReadOnly
     The VM may only read the folders (those without their own ReadOnly).
+    .PARAMETER Isolation
+    Strict: internet only. Isolated: no internet and no local network, only other Isolated VMs; the
+    VM is set up with the internet (Strict) and cut off when that is done. Open: everything.
 
     .EXAMPLE
     New-AicVm -Name agent1 -SharedFolder C:\AICage\shared\agent1
@@ -3566,7 +3643,7 @@ function New-AicVm {
         [switch]$SharedReadOnly,
         [switch]$NoSharedFolder,
         [bool]$AutoStart = $true,
-        [ValidateSet('Strict', 'Open')][string]$Isolation = 'Strict',
+        [ValidateSet('Strict', 'Isolated', 'Open')][string]$Isolation = 'Strict',
         [string]$TimeZone,
         [string]$Keyboard,
         [string[]]$Packages = @(),
@@ -3626,7 +3703,7 @@ function New-AicVm {
         User           = $User
         ShareAccount   = "aic-$Name"
         ShareName      = "AICage-$Name"
-        Isolation      = $Isolation
+        Isolation      = $(if ($Isolation -eq 'Isolated') { 'Strict' } else { $Isolation })   # Isolated: at the end
         Status         = 'creating'
         Created        = (Get-Date).ToString('s')
         Image          = $null
@@ -3706,7 +3783,8 @@ function New-AicVm {
             Set-VMNetworkAdapter -VMName $Name -DhcpGuard On -RouterGuard On
         }
 
-        Invoke-AicStep "Network filter ($Isolation)" { Set-AicIsolation -State $state }
+        if ($Isolation -eq 'Isolated') { Write-AicLog 'Setting the VM up needs the internet: Strict for now, Isolated when it is done' -Level Info }
+        Invoke-AicStep "Network filter ($($state.Isolation))" { Set-AicIsolation -State $state }
 
         Invoke-AicStep 'Start VM and wait for SSH' {
             Remove-AicKnownHost -State $state
@@ -3740,6 +3818,13 @@ function New-AicVm {
             Save-AicState $state
             try { Invoke-AicStep 'Port forwards to this laptop' { Set-AicPortForward -State $state } }
             catch { Write-AicLog 'The VM works without them; Settings can try the ports again.' -Level Warn }
+        }
+
+        if ($Isolation -eq 'Isolated') {
+            $state.Isolation = 'Isolated'
+            Save-AicState $state
+            Invoke-AicStep 'Network filter (Isolated): no internet from now on' { Set-AicIsolation -State $state }
+            [void]@(Sync-AicIsolatedPeers $Name)
         }
 
         # Shared folder and isolation, with automatic repair (and quarantine if that fails).
@@ -3942,9 +4027,12 @@ function Set-AicVm {
     switches them on; @() removes them all.
     .PARAMETER LanPortsOn
     $false switches the network ports off and keeps the list; $true switches them on again.
+    .PARAMETER Isolation
+    Strict: internet only. Isolated: no internet and no local network; the VM sees only the other
+    Isolated VMs (everything of them), and the laptop sees it as before. Open: everything.
     .PARAMETER AllowHosts
     Single computers of the local network, and other Terrarium VMs, that this VM may connect to
-    although it is Strict - the whole list, each with its TCP ports: 'mypc.local: 22, 8080',
+    although it is Strict or Isolated - the whole list, each with its TCP ports: 'mypc.local: 22, 8080',
     '192.168.1.50: 22', 'nas=192.168.1.60: 445' (a name with its address), 'agent2: 22' (another
     VM), 'agent2: *' (all ports). A name is looked up once, now, and its address kept. One
     direction only: agent2 may not connect back unless its own list says so. @() removes them all.
@@ -3970,7 +4058,7 @@ function Set-AicVm {
         [ValidateRange(256, 262144)][int]$MemoryMaxMB,
         [ValidateRange(1, 64)][int]$Cpu,
         [bool]$AutoStart,
-        [ValidateSet('Strict', 'Open')][string]$Isolation,
+        [ValidateSet('Strict', 'Isolated', 'Open')][string]$Isolation,
         [object[]]$SharedFolder,
         [bool]$SharedReadOnly,
         [switch]$NoSharedFolder,
@@ -4019,9 +4107,16 @@ function Set-AicVm {
             Invoke-AicStep "Start with Windows: $AutoStart" { Set-VM -Name $Name -AutomaticStartAction $a -AutomaticStartDelay 20 }
         }
         if ($PSBoundParameters.ContainsKey('Isolation')) {
+            $was = $s.Isolation
+            # Saved first: if the filter fails half way, the next check finishes it in this direction.
             $s.Isolation = $Isolation
-            Invoke-AicStep "Network filter: $Isolation" { Set-AicIsolation -State $s }
             Save-AicState $s
+            Invoke-AicStep "Network filter: $Isolation" { Set-AicIsolation -State $s }
+            if ('Isolated' -in $was, $Isolation) { $linkErrors += @(Sync-AicIsolatedPeers $Name) }
+            if ($Isolation -eq 'Isolated') {
+                $peers = @(Get-AicIsolatedPeers $s | ForEach-Object { "$($_.Name) ($($_.Ip))" })
+                Write-AicLog "$Name has no internet and no local network now. It sees $(if ($peers.Count) { "the other Isolated VMs: $($peers -join ', ')" } else { 'no other VM: none is Isolated yet' }). Test and secure checks it from inside." -Level Ok
+            }
         }
         if ($PSBoundParameters.ContainsKey('AllowHosts')) {
             # The other VM of a link has a filter too: it must let this one in (or no longer).
@@ -4586,6 +4681,22 @@ $mainXaml = @'
       <Setter Property="BorderBrush" Value="#1A5FCC"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
+    <!-- Cells that can be changed: plain text, or a control while the list's Tag is "edit" (Edit mode). -->
+    <Style x:Key="CellText" TargetType="TextBlock">
+      <Style.Triggers>
+        <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource AncestorType=ListView}}" Value="edit">
+          <Setter Property="Visibility" Value="Collapsed"/>
+        </DataTrigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="CellEdit" TargetType="Control">
+      <Setter Property="Visibility" Value="Collapsed"/>
+      <Style.Triggers>
+        <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource AncestorType=ListView}}" Value="edit">
+          <Setter Property="Visibility" Value="Visible"/>
+        </DataTrigger>
+      </Style.Triggers>
+    </Style>
   </Window.Resources>
   <Grid Margin="16,12,16,12">
     <Grid.RowDefinitions>
@@ -4666,7 +4777,18 @@ $mainXaml = @'
       </WrapPanel>
     </DockPanel>
 
-    <Grid Grid.Row="3">
+    <DockPanel Grid.Row="3">
+      <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+        <CheckBox x:Name="EditBox" Content="Edit mode" VerticalAlignment="Center" Margin="0,4,18,4"
+                  ToolTip="Change CPUs, Starts with Windows and Network of your VMs right in the list. Off at every start, so that nothing is changed by a stray click."/>
+        <CheckBox x:Name="AutoApplyBox" Visibility="Collapsed" Content="Auto-apply" VerticalAlignment="Center" Margin="0,4,12,4" ToolTipService.ShowDuration="60000">
+          <CheckBox.ToolTip>
+            <TextBlock MaxWidth="420" TextWrapping="Wrap">Only for what you change in the table below: Starts with Windows, CPUs and Network.<LineBreak/><LineBreak/>On: every change is applied at once. You can go on changing other cells meanwhile; they follow one after the other.<LineBreak/>Off: changes wait until you click Apply, then all of them are applied together.<LineBreak/><LineBreak/>The Settings window is not affected: it always applies its changes with its own Apply button.</TextBlock>
+          </CheckBox.ToolTip>
+        </CheckBox>
+        <Button x:Name="BtnTableApply" Content="Apply" Style="{StaticResource Primary}" Visibility="Collapsed" ToolTip="Apply the changes made in the table"/>
+      </StackPanel>
+      <Grid>
       <ListView x:Name="VmList" SelectionMode="Single" Background="White" BorderBrush="#D0D7E2">
         <ListView.View>
           <GridView>
@@ -4681,9 +4803,42 @@ $mainXaml = @'
             </GridViewColumn>
             <GridViewColumn Header="Address" Width="115" DisplayMemberBinding="{Binding Ip}"/>
             <GridViewColumn Header="Memory now (min-max)" Width="170" DisplayMemberBinding="{Binding Memory}"/>
-            <GridViewColumn Header="CPUs" Width="50" DisplayMemberBinding="{Binding Cpu}"/>
-            <GridViewColumn Header="Starts with Windows" Width="130" DisplayMemberBinding="{Binding AutoStart}"/>
-            <GridViewColumn Header="Network" Width="75" DisplayMemberBinding="{Binding Isolation}"/>
+            <!-- Cells to change: the Tag is the setting's name (see "Changes made in the table"). -->
+            <GridViewColumn Header="CPUs" Width="70">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate>
+                  <Grid>
+                  <TextBlock Style="{StaticResource CellText}" Text="{Binding Cpu}"/>
+                  <ComboBox Style="{StaticResource CellEdit}" Tag="Cpu" Width="54" ItemsSource="{Binding CpuChoices}" SelectedItem="{Binding Cpu, Mode=OneWay}" IsEnabled="{Binding CpuEditable}"
+                            ToolTip="{Binding CpuTip}" ToolTipService.ShowOnDisabled="True"/>
+                  </Grid>
+                </DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn Header="Starts with Windows" Width="130">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate>
+                  <Grid>
+                  <TextBlock Style="{StaticResource CellText}" Text="{Binding AutoStartText}"/>
+                  <CheckBox Style="{StaticResource CellEdit}" Tag="AutoStart" IsChecked="{Binding AutoStart, Mode=OneWay}" IsEnabled="{Binding Editable}" Margin="4,0,0,0" VerticalAlignment="Center"/>
+                  </Grid>
+                </DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn Header="Network" Width="105">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate>
+                  <Grid>
+                  <TextBlock Style="{StaticResource CellText}" Text="{Binding Isolation}"/>
+                  <ComboBox Style="{StaticResource CellEdit}" Tag="Isolation" Width="88" ItemsSource="{Binding NetChoices}" SelectedItem="{Binding Isolation, Mode=OneWay}" IsEnabled="{Binding Editable}" ToolTipService.ShowDuration="60000">
+                    <ComboBox.ToolTip>
+                      <TextBlock MaxWidth="420" TextWrapping="Wrap">Isolated: no internet and no local network; the VM sees only the other Isolated VMs.<LineBreak/>Strict: the internet, but no local network and no other VM.<LineBreak/>Open: the internet and the local network.</TextBlock>
+                    </ComboBox.ToolTip>
+                  </ComboBox>
+                  </Grid>
+                </DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
             <GridViewColumn Header="Ports" Width="130" DisplayMemberBinding="{Binding Ports}"/>
             <GridViewColumn Header="Risks" Width="190">
               <GridViewColumn.CellTemplate>
@@ -4697,9 +4852,12 @@ $mainXaml = @'
           </GridView>
         </ListView.View>
       </ListView>
-      <TextBlock x:Name="EmptyText" Text="No VMs yet. Click &quot;+ New VM&quot; to create one - it takes about 2-3 minutes."
-                 HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#6B7280" IsHitTestVisible="False"/>
-    </Grid>
+      <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
+        <TextBlock x:Name="EmptyText" Text="Looking for your VMs..." HorizontalAlignment="Center" Foreground="#6B7280"/>
+        <ProgressBar x:Name="EmptyBar" Width="220" Height="6" Margin="0,10,0,0" IsIndeterminate="True"/>
+      </StackPanel>
+      </Grid>
+    </DockPanel>
 
     <GridSplitter Grid.Row="4" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Background="Transparent" ResizeDirection="Rows"/>
 
@@ -4834,7 +4992,10 @@ $newXaml = @'
 
           <TextBlock Grid.Row="14" Style="{StaticResource Label}" Text="Network" VerticalAlignment="Top"/>
           <StackPanel Grid.Row="14" Grid.Column="1">
-            <RadioButton x:Name="StrictBox" GroupName="Iso"><TextBlock Text="Strict (recommended): internet only - no home, office or cowork network" TextWrapping="Wrap"/></RadioButton>
+            <RadioButton x:Name="IsolatedBox" GroupName="Iso"><TextBlock Text="Isolated: no internet, no local network - only the other Isolated VMs" TextWrapping="Wrap"/></RadioButton>
+            <TextBlock Style="{StaticResource Hint}" Visibility="{Binding IsChecked, ElementName=IsolatedBox, Converter={StaticResource B2V}}"
+                       Text="The VM is set up with the internet (packages, programs, setup script) and cut off when that is done. AI agents that need an online service, like Claude Code or Codex, do not work in it. This laptop reaches the VM as usual."/>
+            <RadioButton x:Name="StrictBox" GroupName="Iso" Margin="0,4,0,0"><TextBlock Text="Strict (recommended): internet only - no home, office or cowork network" TextWrapping="Wrap"/></RadioButton>
             <RadioButton x:Name="OpenBox" GroupName="Iso" Margin="0,4,0,0"><TextBlock Text="Open: the VM may also reach the local network" TextWrapping="Wrap"/></RadioButton>
             <TextBlock Style="{StaticResource Risk}" Visibility="{Binding IsChecked, ElementName=OpenBox, Converter={StaticResource B2V}}"
                        Text="Risk: the AI can then reach your router, printers, NAS, smart devices and other computers - and the office network when you are there."/>
@@ -5002,7 +5163,10 @@ $settingsXaml = @'
               </Grid>
             </Expander.Header>
           <StackPanel Margin="150,6,0,4">
-            <RadioButton x:Name="StrictBox" GroupName="Iso" Content="Strict (recommended): internet only"/>
+            <RadioButton x:Name="IsolatedBox" GroupName="Iso" Content="Isolated: no internet, only the other Isolated VMs"/>
+            <TextBlock Style="{StaticResource Hint}" Visibility="{Binding IsChecked, ElementName=IsolatedBox, Converter={StaticResource B2V}}"
+                       Text="Isolated VMs see each other completely (all ports, ping); the internet, the local network and all other VMs are blocked. AI agents that need an online service, like Claude Code or Codex, stop working in it. This laptop reaches the VM as usual."/>
+            <RadioButton x:Name="StrictBox" GroupName="Iso" Margin="0,4,0,0" Content="Strict (recommended): internet only"/>
             <RadioButton x:Name="OpenBox" GroupName="Iso" Content="Open: may also reach the local network" Margin="0,4,0,0"/>
             <TextBlock Style="{StaticResource Risk}" Visibility="{Binding IsChecked, ElementName=OpenBox, Converter={StaticResource B2V}}"
                        Text="Risk: the AI can then reach your router, printers, NAS, smart devices and other computers - and the office network when you are there."/>
@@ -5079,6 +5243,7 @@ $settingsXaml = @'
               <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
             <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/><RowDefinition Height="10"/>
               <RowDefinition Height="Auto"/><RowDefinition Height="10"/>
               <RowDefinition Height="Auto"/><RowDefinition Height="10"/>
               <RowDefinition Height="Auto"/>
@@ -5173,7 +5338,7 @@ $win = New-Window $mainXaml
 $ui = @{}
 foreach ($n in 'VersionText', 'Banner', 'BtnFix', 'BtnRecheck', 'BannerTitle', 'BannerDetail', 'BusyText', 'BusyBar',
     'BtnNew', 'BtnStart', 'BtnStop', 'BtnTerminal', 'TerminalChoice', 'BtnDesktop', 'DesktopChoice', 'BtnFolder', 'BtnScreen', 'BtnTest', 'BtnDiagnose', 'BtnSettings', 'BtnRemove',
-    'VmList', 'EmptyText', 'BtnCopyLog', 'BtnOpenLog', 'BtnLogFolder', 'BtnClearLog', 'LogList') {
+    'EditBox', 'AutoApplyBox', 'BtnTableApply', 'VmList', 'EmptyText', 'EmptyBar', 'BtnCopyLog', 'BtnOpenLog', 'BtnLogFolder', 'BtnClearLog', 'LogList') {
     $ui[$n] = $win.FindName($n)
 }
 
@@ -5197,9 +5362,12 @@ $ui.VmList.ItemsSource = $script:VmItems
 $script:Queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
 $script:Op = $null            # the running background operation
 $script:HostOk = $false
+$script:HostChecked = $false  # until the laptop check is done, an empty list says nothing about VMs
 $script:HostFixes = @()
 $script:LastRefresh = [datetime]::MinValue
 $script:VmSignature = $null
+$script:TableEdits = @{}      # changes made in the table, not applied yet: VM name -> @{ setting = value }
+$script:TableApplying = @{}   # the ones being applied now
 
 function Add-LogLine([string]$Level, [string]$Message) {
     $prefix = @{ Info = ''; Step = '==> '; Ok = 'ok  '; Warn = '!!  '; Error = 'XX  '; Cmd = '  > '; Guest = '  | '; Debug = '    ' }[$Level]
@@ -5318,6 +5486,8 @@ $timer.Add_Tick({
         $t = (Get-Date) - $script:Op.Started
         $ui.BusyText.Text = '{0}...  {1}:{2:00}' -f $script:Op.Title, [math]::Floor($t.TotalMinutes), $t.Seconds
         if ($script:Op.Handle.IsCompleted -and $script:Queue.IsEmpty) { Complete-Op }
+    } elseif ($script:TableEdits.Count -and ($ui.AutoApplyBox.IsChecked -or -not $ui.EditBox.IsChecked)) {
+        Start-TableApply
     } elseif (((Get-Date) - $script:LastRefresh).TotalSeconds -ge 5) {
         Update-VmList
     }
@@ -5339,12 +5509,26 @@ function Get-VmHealth($Vm) {
     return $h
 }
 
+function Update-EmptyText([int]$Count) {
+    # In the middle of an empty list: still looking, cannot look, or really no VMs.
+    $ui.EmptyText.Visibility = if ($Count) { 'Collapsed' } else { 'Visible' }
+    $ui.EmptyBar.Visibility = if ($Count -or $script:HostChecked) { 'Collapsed' } else { 'Visible' }
+    $ui.EmptyText.Text = if (-not $script:HostChecked) { 'Looking for your VMs...' }
+        elseif (-not $script:HostOk) { 'Your VMs cannot be shown until the problems above are fixed.' }
+        else { 'No VMs yet. Click "+ New VM" to create one - it takes about 2-3 minutes.' }
+}
+
 function Update-VmList {
+    # An open dropdown in the table holds the mouse: building the list anew would close it. The
+    # timer tries again as soon as the mouse is free.
+    if ($null -ne [System.Windows.Input.Mouse]::Captured) { $script:LastRefresh = [datetime]::MinValue; return }
     $script:LastRefresh = Get-Date
     $vms = @()
     if ($script:HostOk) {
         try { $vms = @(Get-AicVm) } catch { }
     }
+    Update-EmptyText $vms.Count
+    if ($vms.Count) { Remove-StaleTableEdits $vms }
     $sig = ($vms | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}|{10}|{11}|{12}|{13}|{14}' -f $_.Name, $_.State, $_.Status, $_.MemoryMB, $_.MemoryMinMB, $_.MemoryMaxMB, $_.Cpu, $_.AutoStart, $_.Isolation, (Get-ShareSignature $_.Shares), $_.SharedReadOnly,
         (Get-VmHealth $_), ($_.Ports -join ','), ($_.Tools -join ','), "$($_.Sound)$($_.Clipboard)$($_.DesktopSize)$($_.LanSshPort)$($_.LanPorts -join ',')$($_.LanPortList -join ',')$($_.AllowHosts -join ',')" }) -join ';'
     if ($sig -eq $script:VmSignature) { Update-Buttons; return }
@@ -5359,17 +5543,23 @@ function Update-VmList {
         $mem = if ($v.State -eq 'Running') { "$($v.MemoryMB) MB" } else { '-' }
         $item = [pscustomobject]@{
             Name = $v.Name; State = $v.State; Health = $health; HealthBrush = $brush; Ip = $v.Ip
-            Memory = "$mem  ($($v.MemoryMinMB)-$($v.MemoryMaxMB))"; Cpu = $v.Cpu
-            AutoStart = $(if ($v.AutoStart) { 'yes' } else { 'no' }); Isolation = $v.Isolation; SharedFolder = $(if (@($v.Shares).Count) { @($v.Shares | ForEach-Object { $_.Folder }) -join '; ' } else { '(none)' })
+            Memory = "$mem  ($($v.MemoryMinMB)-$($v.MemoryMaxMB))"
+            Cpu = $null; AutoStart = $null; AutoStartText = $(if ($v.AutoStart) { 'yes' } else { 'no' }); Isolation = $null      # set below: a change not applied yet stays visible
+            CpuChoices = [string[]]@(@(1..[math]::Max(1, [math]::Min(16, $script:HostCpus))) + [int]$v.Cpu | Sort-Object -Unique); NetChoices = [string[]]@('Isolated', 'Strict', 'Open')
+            Editable = ($v.State -ne 'missing' -and $v.Status -ne 'creating'); CpuEditable = ($v.State -eq 'Off' -and $v.Status -ne 'creating')
+            CpuTip = $(if ($v.State -eq 'Off') { 'Processors of the VM' } else { 'Stop the VM to change this.' })
+            SharedFolder = $(if (@($v.Shares).Count) { @($v.Shares | ForEach-Object { $_.Folder }) -join '; ' } else { '(none)' })
             Ports = ((@($v.Ports | ForEach-Object { $h, $g = $_.Split(':'); if ($h -eq $g) { $h } else { "$h>$g" } }) +
                 @($v.LanPorts | Where-Object { $_ } | ForEach-Object { $h, $g = $_.Split(':'); if ($h -eq $g) { "$h net" } else { "$h>$g net" } })) -join ', ')
             StoredIn = $(if ($v.Location -eq 'Program') { "program folder" } else { "user folder" }); Risks = (Get-VmRisks $v); Raw = $v
         }
+        $item.Cpu = "$(Get-TableValue $item 'Cpu')"
+        $item.AutoStart = [bool](Get-TableValue $item 'AutoStart')
+        $item.Isolation = "$(Get-TableValue $item 'Isolation')"
         $script:VmItems.Add($item)
         if ($item.Name -eq $selName) { $ui.VmList.SelectedItem = $item }
     }
     if (-not $ui.VmList.SelectedItem -and $script:VmItems.Count -gt 0) { $ui.VmList.SelectedIndex = 0 }
-    $ui.EmptyText.Visibility = if ($script:VmItems.Count -eq 0) { 'Visible' } else { 'Collapsed' }
     Update-Buttons
 }
 
@@ -5392,6 +5582,13 @@ function Update-Buttons {
     $ui.BtnRemove.IsEnabled = -not $busy -and $v
     $ui.BtnFix.IsEnabled = -not $busy
     $ui.BtnRecheck.IsEnabled = -not $busy
+    $n = 0
+    foreach ($e in $script:TableEdits.Values) { $n += $e.Count }
+    $edit = [bool]$ui.EditBox.IsChecked
+    $ui.AutoApplyBox.Visibility = if ($edit) { 'Visible' } else { 'Collapsed' }
+    $ui.BtnTableApply.Visibility = if ($edit -and -not $ui.AutoApplyBox.IsChecked) { 'Visible' } else { 'Collapsed' }
+    $ui.BtnTableApply.IsEnabled = -not $busy -and $n -gt 0
+    $ui.BtnTableApply.Content = if ($n) { "Apply ($n)" } else { 'Apply' }
     $ui.BusyBar.Visibility = if ($busy) { 'Visible' } else { 'Collapsed' }
     if (-not $busy) { $ui.BusyText.Text = '' }
 }
@@ -5411,8 +5608,11 @@ function Set-Banner([string]$Kind, [string]$Title, [string]$Detail) {
 
 function Start-HostCheck {
     Set-Banner info 'Checking this laptop...' ''
+    $script:HostChecked = $false
+    Update-EmptyText $script:VmItems.Count
     Start-Op -Title 'Checking this laptop' -Script 'Test-AicHost' -OnDone {
         param($ok, $out, $err)
+        $script:HostChecked = $true
         if (-not $ok) { Set-Banner fail 'The laptop check failed' $err; return }
         $res = @($out)
         $fails = @($res | Where-Object { $_.Status -eq 'FAIL' })
@@ -5669,7 +5869,7 @@ function Show-NewVmDialog {
     Set-DialogFit $d
     $c = @{ Window = $d; Result = $null; Rows = (New-Object System.Collections.ArrayList) }
     foreach ($n in 'NameBox', 'ShareRows', 'BtnAddShare', 'UserBox', 'PassBox', 'MinMemBox', 'MaxMemBox', 'CpuBox',
-        'DiskBox', 'AutoBox', 'StrictBox', 'OpenBox', 'PortsBox', 'LocHomeBox', 'LocProgramBox', 'ToolDocker', 'ToolClaudeCode', 'ToolCodex', 'ToolDesktop', 'SoundBox', 'ClipBox', 'PkgBox', 'BtnScript', 'ScriptBox', 'TzBox', 'KbBox', 'ErrorText', 'BtnOk', 'BtnCancel',
+        'DiskBox', 'AutoBox', 'StrictBox', 'IsolatedBox', 'OpenBox', 'PortsBox', 'LocHomeBox', 'LocProgramBox', 'ToolDocker', 'ToolClaudeCode', 'ToolCodex', 'ToolDesktop', 'SoundBox', 'ClipBox', 'PkgBox', 'BtnScript', 'ScriptBox', 'TzBox', 'KbBox', 'ErrorText', 'BtnOk', 'BtnCancel',
         'ShareBox', 'FolderWarn', 'NoShareHint') {
         $c[$n] = $d.FindName($n)
     }
@@ -5748,7 +5948,7 @@ function Show-NewVmDialog {
             Name = $name; User = $user; PasswordPlain = $k.PassBox.Text
             MemoryMinMB = $min; MemoryMaxMB = $max; MemoryStartupMB = [math]::Min([math]::Max(1024, $min), $max)
             Cpu = [int]$k.CpuBox.Text; DiskGB = $disk
-            AutoStart = [bool]$k.AutoBox.IsChecked; Isolation = $(if ($k.OpenBox.IsChecked) { 'Open' } else { 'Strict' })
+            AutoStart = [bool]$k.AutoBox.IsChecked; Isolation = (Get-NetChoice $k)
             Location = $(if ($k.LocProgramBox.IsChecked) { 'Program' } else { 'Home' })
         }
         $pk = @($k.PkgBox.Text -split '[\s,]+' | Where-Object { $_ })
@@ -5800,13 +6000,21 @@ New-AicVm @p | Out-Null
 # Settings dialog
 # ---------------------------------------------------------------------------------------------
 
+function Get-NetChoice($k) {
+    # Strict, Isolated or Open, as ticked in the New VM or the Settings dialog.
+    if ($k.OpenBox.IsChecked) { return 'Open' }
+    if ($k.IsolatedBox.IsChecked) { return 'Isolated' }
+    return 'Strict'
+}
+
 function Update-SettingsSummary($k) {
     # One or two lines next to each closed section: what the boxes say now, applied or not.
     # Red: open to the network, or a warning that is only visible inside the section.
     $allow = @($k.AllowBox.Text -split '[\r\n;]+' | ForEach-Object { ($_ -replace '=[^:]*', '').Trim() } | Where-Object { $_ }) -join '; '
     $open = [bool]$k.OpenBox.IsChecked
     $net = if ($open) { 'Open: internet and the local network' } else { 'Strict: internet only' }
-    if ($allow) { $net = if ($open) { "$net`nAlso $allow" } else { "Strict: internet, and only this besides it:`n$allow" } }
+    if ($k.IsolatedBox.IsChecked) { $net = "Isolated: no internet, only the other Isolated VMs$(if ($allow) { "`nand $allow" })" }
+    elseif ($allow) { $net = if ($open) { "$net`nAlso $allow" } else { "Strict: internet, and only this besides it:`n$allow" } }
 
     $rows = @(if ($k.ShareBox.IsChecked) { $k.Rows | ForEach-Object { "~/$($_.RowName.Text.Trim()) = $($_.RowFolder.Text.Trim())$(if ($_.RowReadOnly.IsChecked) { ' (read-only)' })" } })
     $share = if (-not $rows.Count) { 'None' } elseif ($rows.Count -le 2) { $rows -join "`n" } else { "$($rows[0])`nand $($rows.Count - 1) more" }
@@ -5840,7 +6048,7 @@ function Show-SettingsDialog($Raw) {
     $d.Owner = $win
     Set-DialogFit $d
     $c = @{ Window = $d; Result = $null; Raw = $Raw }
-    foreach ($n in 'TitleText', 'MinMemBox', 'MaxMemBox', 'CpuBox', 'CpuHint', 'AutoBox', 'StrictBox', 'OpenBox', 'ShareRows', 'BtnAddShare',
+    foreach ($n in 'TitleText', 'MinMemBox', 'MaxMemBox', 'CpuBox', 'CpuHint', 'AutoBox', 'StrictBox', 'IsolatedBox', 'OpenBox', 'ShareRows', 'BtnAddShare',
         'FolderHint', 'PortsBox', 'ToolDocker', 'ToolClaudeCode', 'ToolCodex', 'ToolDesktop', 'SoundBox', 'ClipBox', 'ToolHint', 'LocHomeBox', 'LocProgramBox', 'ErrorText', 'BtnOk', 'BtnCancel',
         'ShareBox', 'FolderWarn', 'NoShareHint', 'DesktopSizeBox', 'DesktopSizeHint', 'LanBox', 'LanPanel', 'LanPortBox', 'LanHint', 'LanOffHint', 'LanNetWarn', 'LanPrivateBtn',
         'NetPortsBox', 'NetPortsText', 'NetPortsHint', 'NetPortsRisk', 'NetWarn', 'NetPrivateBtn', 'AllowBox', 'AllowHint', 'AllowRisk',
@@ -5852,7 +6060,7 @@ function Show-SettingsDialog($Raw) {
     Set-Combo $c.CpuBox @(1..[math]::Max(1, [math]::Min(16, $script:HostCpus))) $Raw.Cpu
     if ($Raw.State -ne 'Off') { $c.CpuBox.IsEnabled = $false; $c.CpuHint.Visibility = 'Visible' }
     $c.AutoBox.IsChecked = [bool]$Raw.AutoStart
-    if ($Raw.Isolation -eq 'Open') { $c.OpenBox.IsChecked = $true } else { $c.StrictBox.IsChecked = $true }
+    $c["$($Raw.Isolation)Box"].IsChecked = $true
     # Single computers and VMs this VM may connect to, one per line.
     $c.AllowOld = @($Raw.AllowHosts | Where-Object { $_ }) -join "`r`n"
     $c.AllowBox.Text = $c.AllowOld
@@ -5892,9 +6100,10 @@ function Show-SettingsDialog($Raw) {
     foreach ($t in $script:ToolNames) {
         $box = $c["Tool$t"]
         if (@($Raw.Tools) -contains $t) { $box.IsChecked = $true; $box.IsEnabled = $false; $box.Content = "$($box.Content) (installed)" }
-        elseif ($Raw.State -ne 'Running') { $box.IsEnabled = $false }
+        elseif ($Raw.State -ne 'Running' -or $Raw.Isolation -eq 'Isolated') { $box.IsEnabled = $false }
     }
-    if ($Raw.State -ne 'Running') { $c.ToolHint.Text = 'Start the VM to install programs.' }
+    if ($Raw.Isolation -eq 'Isolated') { $c.ToolHint.Text = 'Installing needs the internet: switch the VM to Strict first (Network), then back to Isolated.' }
+    elseif ($Raw.State -ne 'Running') { $c.ToolHint.Text = 'Start the VM to install programs.' }
 
     # Desktop size: the list shows names, the VM keeps Fit, Full or WIDTHxHEIGHT.
     $sizeNames = [ordered]@{ Fit = 'Fit this screen'; Full = 'Full screen' }
@@ -5988,7 +6197,7 @@ function Show-SettingsDialog($Raw) {
         if ($max -ne $r.MemoryMaxMB) { $p.MemoryMaxMB = $max }
         if ($k.CpuBox.IsEnabled -and [int]$k.CpuBox.Text -ne $r.Cpu) { $p.Cpu = [int]$k.CpuBox.Text }
         if ([bool]$k.AutoBox.IsChecked -ne [bool]$r.AutoStart) { $p.AutoStart = [bool]$k.AutoBox.IsChecked }
-        $iso = if ($k.OpenBox.IsChecked) { 'Open' } else { 'Strict' }
+        $iso = Get-NetChoice $k
         if ($iso -ne $r.Isolation) {
             if ($iso -eq 'Open' -and -not (Confirm-OpenNetwork $r.Name)) { return }
             $p.Isolation = $iso
@@ -6022,6 +6231,7 @@ function Show-SettingsDialog($Raw) {
         $clip = [bool]($k.ToolDesktop.IsChecked -and $k.ClipBox.IsChecked)
         if ($clip -ne [bool]$r.Clipboard) { $p.Clipboard = $clip }
         $install = @($script:ToolNames | Where-Object { $k["Tool$_"].IsEnabled -and $k["Tool$_"].IsChecked })
+        if ($install.Count -and $iso -eq 'Isolated') { Show-SettingsError $k 'Installing programs needs the internet: install them first, then switch to Isolated.' 'Net'; return }
         if ($install.Count) { $p.Install = $install }
         $loc = if ($k.LocProgramBox.IsChecked) { 'Program' } else { 'Home' }
         if ($loc -ne $r.Location) { $p.Location = $loc }
@@ -6249,8 +6459,137 @@ $ui.BtnScreen.Add_Click({
     try { Start-Process vmconnect.exe -ArgumentList 'localhost', $v.Name } catch { Add-LogLine 'Error' "Screen: $($_.Exception.Message)" }
 })
 
+# ---- Changes made in the table -----------------------------------------------------------------
+# Starts with Windows, CPUs and Network are changed in their cells. Each change is kept in
+# $script:TableEdits and applied in the background: at once (Auto-apply), or with the Apply button.
+# The cells are plain text until "Edit mode" is ticked; that is never remembered, on purpose.
+
+function Get-TableValue($Item, [string]$Setting, [switch]$Saved) {
+    # What a cell shows: a change not applied yet, else one being applied now, else what the VM has.
+    # -Saved: without the changes not applied yet.
+    $sources = @($script:TableApplying)
+    if (-not $Saved) { $sources = @($script:TableEdits) + $sources }
+    foreach ($s in $sources) {
+        if ($s.ContainsKey($Item.Name) -and $s[$Item.Name].ContainsKey($Setting)) { return $s[$Item.Name][$Setting] }
+    }
+    return $Item.Raw.$Setting
+}
+
+function Set-TableEdit($Item, [string]$Setting, $Value) {
+    # Changing a cell back takes its change away again.
+    if ($Value -eq (Get-TableValue $Item $Setting -Saved)) {
+        if ($script:TableEdits.ContainsKey($Item.Name)) {
+            $script:TableEdits[$Item.Name].Remove($Setting)
+            if (-not $script:TableEdits[$Item.Name].Count) { $script:TableEdits.Remove($Item.Name) }
+        }
+    } else {
+        if (-not $script:TableEdits.ContainsKey($Item.Name)) { $script:TableEdits[$Item.Name] = @{} }
+        $script:TableEdits[$Item.Name][$Setting] = $Value
+    }
+    $Item.$Setting = if ($Setting -eq 'Cpu') { "$Value" } else { $Value }
+    $ui.VmList.SelectedItem = $Item
+    if ($ui.AutoApplyBox.IsChecked) { Start-TableApply }
+    Update-Buttons
+}
+
+function Remove-StaleTableEdits($Vms) {
+    # The VM was removed, or started while a change of its processors was waiting.
+    foreach ($n in @($script:TableEdits.Keys)) {
+        $v = $Vms | Where-Object { $_.Name -eq $n } | Select-Object -First 1
+        if (-not $v) { $script:TableEdits.Remove($n); continue }
+        if ($v.State -ne 'Off' -and $script:TableEdits[$n].ContainsKey('Cpu')) {
+            Add-LogLine 'Warn' "${n}: the change of CPUs was dropped - it needs the VM off"
+            $script:TableEdits[$n].Remove('Cpu')
+            if (-not $script:TableEdits[$n].Count) { $script:TableEdits.Remove($n) }
+        }
+    }
+}
+
+function Start-TableApply {
+    # Everything that waits, in one operation. While another one runs, the timer starts it later.
+    if ($script:Op -or -not $script:TableEdits.Count) { return }
+    $script:TableApplying = $script:TableEdits
+    $script:TableEdits = @{}
+    $names = @($script:TableApplying.Keys | Sort-Object)
+    $list = @(foreach ($n in $names) { $p = @{ Name = $n }; foreach ($k in $script:TableApplying[$n].Keys) { $p[$k] = $script:TableApplying[$n][$k] }; $p })
+    Start-Op -Title "Changing $($names -join ', ')" -Arg $list -Script @'
+param($list)
+$bad = @()
+foreach ($p in $list) {
+    try { Set-AicVm @p -Confirm:$false | Out-Null }
+    catch { $bad += "$($p.Name): $($_.Exception.Message)"; $AicGuiQueue.Enqueue(@('Error', $bad[-1])) }
+}
+if ($bad.Count) { throw ($bad -join "`n") }
+'@ -OnDone {
+        param($ok, $out, $err)
+        $script:TableApplying = @{}
+        $script:VmSignature = $null      # show what the VMs really have now, also after an error
+        if (-not $ok) { [System.Windows.MessageBox]::Show("Not everything could be changed:`n`n$err`n`nThe log below shows the details.", 'Terrarium', 'OK', 'Error') | Out-Null }
+    }
+}
+
+function Get-UiParent($Element, [type[]]$Types) {
+    # The element itself or the nearest one around it that is of one of these types.
+    while ($Element -is [System.Windows.Media.Visual]) {
+        foreach ($t in $Types) { if ($Element -is $t) { return $Element } }
+        $Element = [System.Windows.Media.VisualTreeHelper]::GetParent($Element)
+    }
+}
+
+$ui.AutoApplyBox.IsChecked = [bool](Get-AicSetting -Name TableAutoApply -Default $true)
+$ui.AutoApplyBox.Add_Click({
+    try { Set-AicSetting -Name TableAutoApply -Value ([bool]$ui.AutoApplyBox.IsChecked) } catch { Add-LogLine 'Error' "Could not save the choice: $($_.Exception.Message)" }
+    if ($ui.AutoApplyBox.IsChecked) { Start-TableApply }
+    Update-Buttons
+})
+$ui.BtnTableApply.Add_Click({ Start-TableApply })
+$ui.EditBox.Add_Click({
+    if (-not $ui.EditBox.IsChecked -and -not $ui.AutoApplyBox.IsChecked -and $script:TableEdits.Count) {
+        # Ticked again while the question is open, so that the timer does not apply anything yet.
+        $ui.EditBox.IsChecked = $true
+        $a = [System.Windows.MessageBox]::Show("Changes in the table are not applied yet ($(@($script:TableEdits.Keys | Sort-Object) -join ', ')).`n`nApply them now?  No: drop them.", 'Terrarium', 'YesNoCancel', 'Question')
+        if ($a -eq 'Cancel') { return }
+        if ($a -eq 'No') { $script:TableEdits = @{}; $script:VmSignature = $null; $script:LastRefresh = [datetime]::MinValue }
+        $ui.EditBox.IsChecked = $false
+        Start-TableApply
+    }
+    $ui.VmList.Tag = if ($ui.EditBox.IsChecked) { 'edit' } else { $null }
+    Update-Buttons
+})
+
+$ui.VmList.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, [System.Windows.RoutedEventHandler]{
+    param($src, $e)
+    $box = $e.OriginalSource
+    if ($box -is [System.Windows.Controls.CheckBox] -and $box.Tag) { Set-TableEdit $box.DataContext $box.Tag ([bool]$box.IsChecked) }
+})
+$ui.VmList.AddHandler([System.Windows.Controls.Primitives.Selector]::SelectionChangedEvent, [System.Windows.Controls.SelectionChangedEventHandler]{
+    param($src, $e)
+    $box = $e.OriginalSource
+    if ($box -isnot [System.Windows.Controls.ComboBox] -or $null -eq $box.SelectedItem) { return }
+    $item = $box.DataContext
+    if (-not $item -or -not $item.PSObject.Properties['Raw']) { return }
+    # Also raised when the list fills its cells: then the value is the one the cell has anyway.
+    $value = if ($box.Tag -eq 'Cpu') { [int]$box.SelectedItem } else { "$($box.SelectedItem)" }
+    $shown = Get-TableValue $item $box.Tag
+    if ($value -eq $shown) { return }
+    if ($value -eq 'Open' -and (Get-TableValue $item 'Isolation' -Saved) -ne 'Open') {
+        $box.IsDropDownOpen = $false
+        if (-not (Confirm-OpenNetwork $item.Name)) { $box.SelectedItem = "$shown"; return }
+    }
+    Set-TableEdit $item $box.Tag $value
+})
+# The wheel scrolls the list; it must not change a closed dropdown under the mouse.
+$ui.VmList.Add_PreviewMouseWheel({
+    param($src, $e)
+    $box = Get-UiParent $e.OriginalSource ([System.Windows.Controls.ComboBox])
+    if ($box -and -not $box.IsDropDownOpen) { $e.Handled = $true }
+})
+
 $ui.VmList.Add_SelectionChanged({ Update-Buttons })
 $ui.VmList.Add_MouseDoubleClick({
+    param($src, $e)
+    # Two quick clicks on a checkbox or dropdown are not meant to open the VM.
+    if (Get-UiParent $e.OriginalSource ([System.Windows.Controls.ComboBox], [System.Windows.Controls.ComboBoxItem], [System.Windows.Controls.CheckBox])) { return }
     $v = Get-SelectedVm
     if ($v -and $v.State -eq 'Running') { Open-Vm $v $script:TerminalProgram }
 })
@@ -6268,6 +6607,10 @@ $win.Add_Closing({
     param($src, $e)
     if ($script:Op) {
         $a = [System.Windows.MessageBox]::Show("'$($script:Op.Title)' is still running. Closing now may leave it half done.`n`nClose anyway?", 'Terrarium', 'YesNo', 'Warning')
+        if ($a -ne 'Yes') { $e.Cancel = $true; return }
+    }
+    if ($script:TableEdits.Count) {
+        $a = [System.Windows.MessageBox]::Show("Changes in the table are not applied yet ($(@($script:TableEdits.Keys | Sort-Object) -join ', ')).`n`nClose without them?", 'Terrarium', 'YesNo', 'Warning')
         if ($a -ne 'Yes') { $e.Cancel = $true }
     }
 })

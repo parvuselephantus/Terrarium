@@ -21,8 +21,12 @@ https://github.com/user-attachments/assets/685b9f1e-c72f-44c1-a829-ee322638b12d
 Full quality: [terrarium-intro.mp4](https://github.com/parvuselephantus/Terrarium/releases/download/v1.3.0/terrarium-intro.mp4)
 ([1.3.0 release](https://github.com/parvuselephantus/Terrarium/releases/tag/v1.3.0)).*
 
-Version 1.4.1 repairs links between two *Strict* VMs, writes the names of allowed computers into the VM
-at Apply (they stay after a restart), and makes *Diagnose* show the problems it finds again.
+Version 1.5.0 adds a third network mode, [*Isolated*](#isolated-no-internet): no internet and no local
+network, but the Isolated VMs see each other. CPUs, *Starts with Windows* and *Network* can be
+[changed in the table](#change-several-vms-at-once), for several VMs in a row. In *Settings* - *Advanced*,
+*Desktop size* and *SSH from the network* no longer cover each other.
+1.4.1 repaired links between two *Strict* VMs, wrote the names of allowed computers into the VM
+at Apply (they stay after a restart), and made *Diagnose* show the problems it finds again.
 1.4.0 added: a *Strict* VM can reach [one computer or another VM](#one-computer-or-another-vm),
 only on the ports you list, while the rest of your network stays blocked. In *Settings*, *Network*,
 *Shared folders* and *Ports* are now closed sections with a short summary; click one to open it.
@@ -88,6 +92,39 @@ checklist.
 Every new VM is checked automatically. If it can reach something it must not, Terrarium repairs
 the protection; if that does not help, it disconnects the VM's network and tells you
 (**quarantined**). **Test and secure** runs the check again at any time.
+
+## Change several VMs at once
+
+Tick **Edit mode** above the table to change **CPUs**, **Starts with Windows** and **Network** right
+there. It is off whenever Terrarium starts, so a stray click changes nothing. CPUs need the VM off.
+While it is on:
+
+- *Auto-apply* on (the default): every change is applied at once. You can go on with the next cell
+  while Terrarium works; the changes follow one after the other.
+- *Auto-apply* off: changes wait until you click **Apply**, then all of them are applied together.
+
+This is only about the table. The **Settings** window always applies with its own *Apply* button.
+
+## Isolated: no internet
+
+For security work, malware samples or anything else that must not get out. Choose *Isolated* under
+*Network* (table, *Settings* or *New VM*), or `Set-AicVm lab1 -Isolation Isolated`.
+
+| Network | Internet | Local network | Other VMs |
+|---|---|---|---|
+| *Isolated* | no | no | the other *Isolated* ones: all ports, UDP, ping |
+| *Strict* | yes | no | no |
+| *Open* | yes | yes | no, unless the other VM lets it in |
+
+- **All Isolated VMs are one group.** They reach each other by address (the *Address* column). To
+  let an Isolated VM reach a Strict one or a computer at home, list it in
+  [*May also connect to*](#one-computer-or-another-vm) - that one may then be a way out.
+- **This laptop** reaches the VM as usual: Terminal, Desktop, ports. The shared folder also stays;
+  untick it if nothing at all should pass.
+- **AI agents that need an online service** (Claude Code, Codex) do not work in an Isolated VM, and
+  neither do `apt` and the like. A new VM is set up with the internet first and cut off at the end.
+  To install something later, switch to *Strict* and back.
+- *Test and secure* checks from inside that the internet is closed and the other Isolated VMs answer.
 
 ## Desktop
 
@@ -205,7 +242,7 @@ that port. Turn it off when you no longer need it. The **Risks** column shows it
 ## One computer or another VM
 
 *Strict* blocks your whole network and the other VMs. When a VM needs just one of them, leave it
-*Strict* and list that one in **Settings** - *Network* - *May also connect to*, one per line with
+*Strict* (or *Isolated*) and list that one in **Settings** - *Network* - *May also connect to*, one per line with
 its TCP ports:
 
 ```
